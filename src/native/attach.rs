@@ -11,8 +11,10 @@ use crate::app::snapshot::{EngineSnapshot, SnapshotContext, ATTACH_PROTOCOL_VERS
 use crate::app::{
     advance_ui_effects_for_frame, initial_app_state, AppCapabilities, AppMode, AppState,
 };
+use crate::terminal_event::Event;
 use crate::theme::native as themes;
 use crate::tui::effects::RuntimeEffect;
+use crate::tui::{events, runtime::native_pasted_text_supported};
 use ratatui::{backend::Backend, layout::Rect, Terminal};
 use serde::{Deserialize, Serialize};
 use std::io::{self, IsTerminal};
@@ -24,6 +26,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::JoinHandle;
+use web_time::Instant;
 
 pub(crate) const SOCKET_FILE_NAME: &str = "superseedr.sock";
 /// Upper bound on a single frame, so a corrupt length cannot exhaust memory.
@@ -615,6 +618,7 @@ pub(crate) struct AttachClientState {
     pub(crate) app_state: AppState,
     context: SnapshotContext,
     custom_theme_selection: Option<String>,
+    dismissed_daemon_error: Option<String>,
     /// Notice shown until dismissed; re-applied after snapshots,
     /// which otherwise overwrite `system_error` with the daemon's value.
     notice: Option<String>,
@@ -633,12 +637,18 @@ impl AttachClientState {
             app_state,
             context,
             custom_theme_selection,
+            dismissed_daemon_error: None,
             notice: None,
         }
     }
 
     pub(crate) fn apply_snapshot(&mut self, snapshot: EngineSnapshot) {
         self.context = snapshot.apply(&mut self.app_state);
+        if self.app_state.system_error == self.dismissed_daemon_error {
+            self.app_state.system_error = None;
+        } else {
+            self.dismissed_daemon_error = None;
+        }
         self.show_notice();
     }
 
@@ -659,18 +669,35 @@ impl AttachClientState {
         ))
     }
 
-    pub(crate) fn handle_event(&mut self, event: crate::terminal_event::Event) {
+    fn handle_event(&mut self, event: Event, now: Instant) {
+        let is_paste = events::pending_paste_text_before_event(&event, &self.app_state)
+            .is_some_and(native_pasted_text_supported);
+        let translated = events::translate_event(event, &mut self.app_state, now, is_paste);
+        for event in translated {
+            self.reduce_event(event);
+        }
+    }
+
+    fn flush_paste_burst(&mut self, now: Instant) {
+        let is_paste =
+            events::due_paste_text(&self.app_state, now).is_some_and(native_pasted_text_supported);
+        for event in events::flush_due_events(&mut self.app_state, now, is_paste) {
+            self.reduce_event(event);
+        }
+    }
+
+    fn reduce_event(&mut self, event: Event) {
         let shown_before = self.notice_is_shown();
+        let previous_error = self.app_state.system_error.clone();
         // Report as a shared follower so the reducer skips optimistic engine edits.
-        let effects = crate::tui::events::reduce_event(
-            event,
-            &mut self.app_state,
-            &self.context.settings,
-            true,
-        );
-        if shown_before && self.app_state.system_error.is_none() {
-            // The user dismissed the notice.
-            self.notice = None;
+        let effects =
+            events::reduce_event(event, &mut self.app_state, &self.context.settings, true);
+        if previous_error.is_some() && self.app_state.system_error.is_none() {
+            if shown_before {
+                self.notice = None;
+            } else {
+                self.dismissed_daemon_error = previous_error;
+            }
         }
         for effect in effects {
             self.handle_effect(effect);
@@ -840,6 +867,7 @@ where
     client.draw(terminal)?;
 
     let reason = loop {
+        let paste_deadline = client.app_state.ui.normal_paste_burst.next_deadline();
         let frame_interval = match client.app_state.mode {
             AppMode::PowerSaving => Duration::from_secs(1),
             AppMode::Welcome => Duration::from_millis(16),
@@ -847,7 +875,7 @@ where
         };
         tokio::select! {
             event = input_rx.recv() => match event {
-                Some(event) => client.handle_event(event),
+                Some(event) => client.handle_event(event, Instant::now()),
                 None => break DetachReason::StreamError("terminal input closed".to_string()),
             },
             changed = updates.changed() => {
@@ -869,6 +897,13 @@ where
                     client.custom_theme_selection.as_deref(),
                 );
             }
+            _ = async {
+                if let Some(deadline) = paste_deadline {
+                    tokio::time::sleep_until(deadline.into()).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => client.flush_paste_burst(Instant::now()),
             _ = tokio::time::sleep(frame_interval) => {}
         }
         if client.app_state.should_quit {
@@ -1242,6 +1277,61 @@ mod tests {
         let written = files_with_extension(dir.path(), "magnet");
         assert_eq!(written.len(), 1);
         assert_eq!(std::fs::read_to_string(&written[0]).expect("read"), magnet);
+    }
+
+    #[test]
+    fn unbracketed_magnet_paste_flushes_without_opening_help() {
+        use crate::terminal_event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = client_with_command_folder(dir.path(), false);
+        let magnet = format!(
+            "magnet:?xt=urn:btih:{}&dn=Evening%20Fixture",
+            "ab".repeat(20)
+        );
+        let now = Instant::now();
+        for ch in magnet.chars() {
+            client.handle_event(
+                Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)),
+                now,
+            );
+        }
+        assert!(matches!(client.app_state.mode, AppMode::Normal));
+        assert!(files_with_extension(dir.path(), "magnet").is_empty());
+        client.flush_paste_burst(now + Duration::from_millis(50));
+        assert!(matches!(client.app_state.mode, AppMode::Normal));
+        let files = files_with_extension(dir.path(), "magnet");
+        assert_eq!(files.len(), 1);
+        assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), magnet);
+    }
+
+    #[test]
+    fn dismissing_daemon_error_hides_repeats_until_the_error_changes() {
+        use crate::terminal_event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let snapshot = |error: Option<&str>| {
+            let mut snapshot = snapshot_with_torrent("Sample Torrent");
+            snapshot.status.system_error = error.map(str::to_owned);
+            snapshot
+        };
+        let mut client =
+            AttachClientState::new(snapshot(Some("First error")), Rect::new(0, 0, 80, 24));
+        let dismiss = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::SHIFT));
+        client.handle_event(dismiss.clone(), Instant::now());
+        client.apply_snapshot(snapshot(Some("First error")));
+        assert_eq!(client.app_state.system_error, None);
+        client.apply_snapshot(snapshot(Some("Second error")));
+        assert_eq!(
+            client.app_state.system_error.as_deref(),
+            Some("Second error")
+        );
+        client.handle_event(dismiss, Instant::now());
+        client.apply_snapshot(snapshot(None));
+        client.apply_snapshot(snapshot(Some("Second error")));
+        assert_eq!(
+            client.app_state.system_error.as_deref(),
+            Some("Second error")
+        );
     }
 
     #[test]
