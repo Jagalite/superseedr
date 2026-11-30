@@ -1,5 +1,20 @@
 # Changelog
 
+## Release v1.0.18
+### 🚀 New Features
+- **Headless Mode and Terminal Attach**: Run without a terminal with `--headless`, or start in the background with `--detach` on Unix. Use `superseedr attach` to view live activity, send supported torrent controls, and add pasted magnets through the running daemon.
+- **Ember Dusk and Custom Themes**: Added the animated Ember Dusk palette. Copy a built-in TOML template into your local `themes/` directory to create a custom palette. Built-in and custom themes cycle together alphabetically, and the active palette updates when a valid edit is saved. See the [theme setup guide](configuration-and-backups.md#custom-terminal-themes).
+
+### ✨ Improvements
+- **Lower Memory Overhead**: Reduce retained peer and attach history, protocol and tracker buffers, journal data, and telemetry allocations. Restricted peer history is pruned after 15 minutes.
+- **Responsive Attached Terminals**: Keep the latest snapshot for slow clients and build attached activity history locally to reduce repeated snapshot work.
+- **Autosave**: Coalesce save bursts and log save failures without opening disruptive popups.
+
+### 🐛 Bug Fixes
+- **Theme Switching**: Preserve the global refresh rate when cycling themes. If an edit to the active custom palette is invalid, keep the last valid colors.
+- **Attach Input and Notices**: Recognize magnet pastes sent as individual keystrokes and keep a dismissed daemon error hidden until it clears or changes.
+- **Connection Lifecycle**: Suppress overlapping outbound dials to the same peer and bound how long abandoned uTP connections retain pending work.
+
 ## Release v1.0.17
 ### 🚀 New Features
 - **Session Receipt**: Show a themed summary at shutdown with final transfer and session statistics, including peer activity.
