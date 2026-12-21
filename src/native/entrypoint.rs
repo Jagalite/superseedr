@@ -2542,7 +2542,6 @@ fn process_cli_request(
             };
             let mut offline_add_settings = settings.clone();
             for input in expand_add_inputs(inputs) {
-                tracing::info!(target: "superseedr", "Processing Add subcommand input: {}", input);
                 if *validated || download_path.is_some() {
                     let request = add_control_request_for_input(
                         &input,

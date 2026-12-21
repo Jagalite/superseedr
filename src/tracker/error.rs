@@ -7,6 +7,9 @@ use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub(crate) enum TrackerError {
+    #[error("Tracker announce timed out")]
+    Timeout,
+
     #[error("Request failed networking with tracker.")]
     Request(#[from] reqwest::Error),
 
@@ -24,4 +27,20 @@ pub(crate) enum TrackerError {
 
     #[error("Tracker protocol error: {0}")]
     Protocol(String),
+}
+
+impl TrackerError {
+    // Network errors and remote failure messages can contain the entire announce URL.
+    pub(crate) fn diagnostic(&self) -> &'static str {
+        match self {
+            Self::Timeout => "tracker request timed out",
+            Self::Request(error) if error.is_timeout() => "tracker request timed out",
+            Self::Request(_) => "tracker HTTP request failed",
+            Self::Io(_) => "tracker I/O failed",
+            Self::Bencode(_) => "invalid tracker response",
+            Self::Tracker(_) => "tracker rejected announce",
+            Self::InvalidUrl(_) => "invalid tracker URL",
+            Self::Protocol(_) => "tracker protocol error",
+        }
+    }
 }

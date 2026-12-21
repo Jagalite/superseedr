@@ -257,7 +257,7 @@ impl TorrentManager {
                 self.rtc.services.remove(&report.url);
                 self.pending_started_announces.remove(&report.url);
                 self.pending_completion_announces.remove(&report.url);
-                tracing::debug!(%error, "WebTorrent tracker failed");
+                tracing::debug!(detail_bytes = error.len(), "WebTorrent tracker failed");
                 self.apply_action(Action::TrackerError { url: report.url });
             }
             Observation::Peer {

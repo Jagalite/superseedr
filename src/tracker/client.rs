@@ -28,6 +28,7 @@ const UDP_ANNOUNCE_ACTION: u32 = 1;
 const UDP_ERROR_ACTION: u32 = 3;
 const SYSTEM_TRACKER_DNS_TIMEOUT: Duration = Duration::from_secs(1);
 const TRACKER_PEER_DNS_CONCURRENCY: usize = 8;
+const HTTP_ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(60);
 const UDP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const UDP_REQUEST_RETRIES: usize = 3;
 
@@ -166,7 +167,9 @@ struct AnnounceParams {
 
 async fn make_announce_request(params: AnnounceParams) -> Result<TrackerResponse, TrackerError> {
     match tracker_scheme(&params.announce_link)? {
-        TrackerScheme::Http => make_http_announce_request(&params).await,
+        TrackerScheme::Http => timeout(HTTP_ANNOUNCE_TIMEOUT, make_http_announce_request(&params))
+            .await
+            .map_err(|_| TrackerError::Timeout)?,
         TrackerScheme::Udp => make_udp_announce_request(&params).await,
     }
 }
@@ -881,6 +884,96 @@ mod tests {
             vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 6881))]
         );
         assert_eq!((response.interval, response.min_interval), (0, None));
+    }
+
+    #[tokio::test]
+    async fn tracker_diagnostics_exclude_rejected_urls_and_remote_text() {
+        let (_handle, lease) = ipv4_network_lease();
+        let error = announce_started(
+            &lease,
+            "http://[::1]/announce?key=secret".into(),
+            &[0; 20],
+            "abcdefghijklmnopqrst".into(),
+            51413,
+            1,
+        )
+        .await
+        .unwrap_err();
+        for error in [error, TrackerError::Tracker("rejected key=secret".into())] {
+            assert!(!error.diagnostic().contains("secret"));
+        }
+    }
+
+    #[tokio::test]
+    async fn tracker_silent_http_announce_expires() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_handle, lease) = unrestricted_network_lease();
+        let request = tokio::spawn(async move {
+            announce_started(
+                &lease,
+                format!("http://{addr}/announce"),
+                &[0; 20],
+                "abcdefghijklmnopqrst".into(),
+                51413,
+                1,
+            )
+            .await
+        });
+        let (_stream, _) = timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(super::HTTP_ANNOUNCE_TIMEOUT + Duration::from_secs(1)).await;
+        assert!(matches!(
+            timeout(Duration::from_secs(1), request)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(TrackerError::Timeout)
+        ));
+    }
+
+    #[tokio::test]
+    async fn tracker_redirect_does_not_send_announce_url_as_referer() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let first = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let second = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = first.local_addr().unwrap();
+        let destination = second.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for (listener, response) in [
+                (first, format!("HTTP/1.1 302 Found\r\nLocation: http://{destination}/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")),
+                (second, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nd8:intervali60e5:peers0:e".into()),
+            ] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" { break; }
+                    assert!(!line.to_ascii_lowercase().starts_with("referer:"));
+                }
+                stream.get_mut().write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let (_handle, lease) = unrestricted_network_lease();
+        timeout(
+            Duration::from_secs(5),
+            announce_started(
+                &lease,
+                format!("http://{addr}/announce?key=secret"),
+                &[0; 20],
+                "abcdefghijklmnopqrst".into(),
+                51413,
+                1,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.await.unwrap();
     }
 
     #[test]

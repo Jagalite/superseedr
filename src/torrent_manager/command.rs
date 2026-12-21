@@ -192,7 +192,7 @@ pub enum NetworkResult {
     },
     CompletionAnnounceFinished {
         url: String,
-        error: Option<String>,
+        result: Result<TrackerResponse, String>,
     },
     UnresponsivePeer(String),
     RecoveryReady,

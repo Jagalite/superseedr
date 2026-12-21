@@ -33,7 +33,7 @@ impl TorrentManager {
                 _ = shutdown_rx.recv() => return,
                 result = announce => match result {
                     Ok(Ok(response)) => Ok(response),
-                    Ok(Err(error)) => Err(error.to_string()),
+                    Ok(Err(error)) => Err(error.diagnostic().to_owned()),
                     Err(_) => return,
                 },
             };
@@ -87,16 +87,16 @@ impl TorrentManager {
                 uploaded,
                 downloaded,
             ));
-            let error = tokio::select! {
+            let result = tokio::select! {
                 biased;
                 _ = shutdown_rx.recv() => return,
                 result = announce => match result {
-                    Ok(Ok(_)) => None,
-                    Ok(Err(error)) => Some(error.to_string()),
+                    Ok(Ok(response)) => Ok(response),
+                    Ok(Err(error)) => Err(error.diagnostic().to_owned()),
                     Err(_) => return,
                 },
             };
-            let result = NetworkResult::CompletionAnnounceFinished { url, error };
+            let result = NetworkResult::CompletionAnnounceFinished { url, result };
             send_generation_scoped_tracker_result(
                 &manager_tx,
                 result,
@@ -163,7 +163,7 @@ impl TorrentManager {
                 },
                 Err(e) => NetworkResult::AnnounceFailed {
                     url,
-                    error: e.to_string(),
+                    error: e.diagnostic().to_owned(),
                 },
             };
             send_generation_scoped_tracker_result(&tx, result, &network_scope, &mut shutdown_rx)
