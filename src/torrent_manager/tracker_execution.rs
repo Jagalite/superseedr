@@ -13,11 +13,7 @@ impl TorrentManager {
         let scope_id = network_scope.id();
         let info_hash = self.state.info_hash.clone();
         let client_id = self.settings.client_id.clone();
-        let torrent_size_left = self
-            .state
-            .multi_file_info
-            .as_ref()
-            .map_or(0, |mfi| mfi.total_size as usize);
+        let remaining = self.state.tracker_bytes_left() as usize;
 
         self.started_announce_scopes.insert(url.clone(), scope_id);
         let network_lease = network_scope.lease().clone();
@@ -30,7 +26,7 @@ impl TorrentManager {
                 &info_hash,
                 client_id,
                 client_port,
-                torrent_size_left,
+                remaining,
             ));
             let result = tokio::select! {
                 biased;
@@ -140,25 +136,7 @@ impl TorrentManager {
         let ul = self.state.session_total_uploaded as usize;
         let dl = self.state.session_total_downloaded as usize;
 
-        let torrent_size_left = if let Some(mfi) = &self.state.multi_file_info {
-            let completed = self
-                .state
-                .piece_manager
-                .bitfield
-                .iter()
-                .filter(|&&s| s == PieceStatus::Done)
-                .count();
-            let piece_len = self
-                .state
-                .torrent
-                .as_ref()
-                .map(|t| t.info.piece_length)
-                .unwrap_or(0) as u64;
-            let completed_bytes = (completed as u64) * piece_len;
-            mfi.total_size.saturating_sub(completed_bytes) as usize
-        } else {
-            0
-        };
+        let remaining = self.state.tracker_bytes_left() as usize;
 
         let tx = self.torrent_manager_tx.clone();
         let mut shutdown_rx = self.shutdown_tx.subscribe();
@@ -174,7 +152,7 @@ impl TorrentManager {
                     port,
                     ul,
                     dl,
-                    torrent_size_left
+                    remaining
                 ) => r
             };
 

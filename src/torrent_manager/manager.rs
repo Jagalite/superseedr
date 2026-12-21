@@ -877,7 +877,7 @@ impl TorrentManager {
                         1,
                     );
                 }
-                event!(Level::DEBUG, %url, %error, "started announce failed");
+                event!(Level::DEBUG, %error, "started announce failed");
                 self.apply_action(Action::TrackerError { url });
             }
         }
@@ -927,7 +927,7 @@ impl TorrentManager {
         }
         self.completion_announce_scopes.remove(&url);
         if let Some(error) = error {
-            event!(Level::DEBUG, %url, %error, "completion announce failed");
+            event!(Level::DEBUG, %error, "completion announce failed");
             self.apply_action(Action::TrackerError { url });
         } else {
             self.pending_completion_announces.remove(&url);
@@ -1370,7 +1370,7 @@ impl TorrentManager {
                 match decode(t) {
                     Ok(decoded_url) => Some(decoded_url.into_owned()),
                     Err(e) => {
-                        event!(Level::DEBUG, tracker_url = %t, error = %e, "Failed to decode tracker URL from magnet link, skipping.");
+                        event!(Level::DEBUG, error = %e, "Failed to decode tracker URL from magnet link, skipping.");
                         None
                     }
                 }
@@ -4712,7 +4712,7 @@ impl TorrentManager {
 
                         TorrentCommand::MetadataRequest { peer_id, piece } => self.metadata_request(peer_id, piece),
                         TorrentCommand::MetadataTorrent(torrent, metadata_length) => {
-                            #[cfg(all(feature = "dht", feature = "pex"))]
+                            #[cfg(any(feature = "dht", feature = "pex"))]
                             if torrent.info.private == Some(1) {
                                 break Ok(());
                             }

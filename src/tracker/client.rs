@@ -171,12 +171,23 @@ async fn make_announce_request(params: AnnounceParams) -> Result<TrackerResponse
     }
 }
 
+fn http_announce_url(link: &str, query: &str) -> String {
+    // Fragments are local to the client. Keep tracker credentials and binary
+    // fields byte-for-byte encoded instead of form-decoding and re-encoding.
+    let base = link.split_once('#').map_or(link, |(base, _)| base);
+    let separator = match base.split_once('?') {
+        None => "?",
+        Some((_, existing)) if existing.is_empty() || existing.ends_with('&') => "",
+        Some(_) => "&",
+    };
+    format!("{base}{separator}{query}")
+}
+
 async fn make_http_announce_request(
     params: &AnnounceParams,
 ) -> Result<TrackerResponse, TrackerError> {
-    let mut link = format!(
-        "{}?info_hash={}&peer_id={}&port={}&uploaded={}&downloaded={}&left={}&numwant={}&compact=1",
-        params.announce_link,
+    let mut query = format!(
+        "info_hash={}&peer_id={}&port={}&uploaded={}&downloaded={}&left={}&numwant={}&compact=1",
         encode_url_nn(&params.hashed_info_dict),
         encode_url_nn(params.client_id.as_bytes()),
         params.client_port,
@@ -187,7 +198,7 @@ async fn make_http_announce_request(
     );
 
     if let Some(event_val) = params.event {
-        link.push_str(&format!("&event={}", event_val));
+        query.push_str(&format!("&event={}", event_val));
     }
 
     let client = params
@@ -195,7 +206,7 @@ async fn make_http_announce_request(
         .tracker_http_client()
         .map_err(|error| TrackerError::Protocol(error.to_string()))?;
     let request = client
-        .get(link)
+        .get(http_announce_url(&params.announce_link, &query))
         .map_err(|error| TrackerError::Protocol(error.to_string()))?;
     let response = params
         .network_lease
@@ -226,9 +237,7 @@ async fn make_http_announce_request(
         .map_err(|error| TrackerError::Protocol(error.to_string()))??;
     parse_http_tracker_response(&response, &params.network_lease)
         .await
-        .map_err(|error| {
-            classify_http_tracker_error(error, &response, status, content_type.as_deref())
-        })
+        .map_err(|error| classify_http_tracker_error(error, status, content_type.as_deref()))
 }
 
 async fn parse_http_tracker_response(
@@ -268,8 +277,8 @@ async fn parse_http_tracker_response(
     Ok(TrackerResponse {
         failure_reason: None,
         warning_message: raw_response.warning_message,
-        interval: raw_response.interval,
-        min_interval: raw_response.min_interval,
+        interval: raw_response.interval.max(0),
+        min_interval: raw_response.min_interval.filter(|&seconds| seconds > 0),
         tracker_id: raw_response.tracker_id,
         complete: raw_response.complete,
         incomplete: raw_response.incomplete,
@@ -368,27 +377,20 @@ where
 
 fn classify_http_tracker_error(
     error: TrackerError,
-    response: &[u8],
     status: StatusCode,
     content_type: Option<&str>,
 ) -> TrackerError {
     match error {
         TrackerError::Bencode(_) => {
-            let preview = response_preview(response);
-            let preview_suffix = preview
-                .as_deref()
-                .map(|value| format!("; body starts with {:?}", value))
-                .unwrap_or_default();
             let html_hint = content_type
                 .filter(|value| value.starts_with("text/html"))
                 .map(|_| " (received HTML, likely not a tracker response)")
                 .unwrap_or("");
             TrackerError::Protocol(format!(
-                "HTTP tracker returned non-bencoded response (status {}{}{}{})",
+                "HTTP tracker returned non-bencoded response (status {}{}{})",
                 status,
                 format_content_type_suffix(content_type),
                 html_hint,
-                preview_suffix
             ))
         }
         other => other,
@@ -399,23 +401,6 @@ fn format_content_type_suffix(content_type: Option<&str>) -> String {
     content_type
         .map(|value| format!(", content-type {}", value))
         .unwrap_or_default()
-}
-
-fn response_preview(response: &[u8]) -> Option<String> {
-    let preview = String::from_utf8_lossy(&response[..response.len().min(80)]);
-    let preview = preview
-        .chars()
-        .map(|ch| {
-            if ch.is_control() && !ch.is_whitespace() {
-                '.'
-            } else {
-                ch
-            }
-        })
-        .collect::<String>()
-        .trim()
-        .to_string();
-    (!preview.is_empty()).then_some(preview)
 }
 
 async fn make_udp_announce_request(
@@ -566,7 +551,7 @@ async fn send_udp_connect_request(socket: &UdpSocket) -> Result<u64, TrackerErro
 }
 
 fn parse_udp_connect_response(response: &[u8], transaction_id: u32) -> Result<u64, TrackerError> {
-    if response.len() < 16 {
+    if response.len() < 8 {
         return Err(TrackerError::Protocol(
             "UDP tracker connect response was too short".to_string(),
         ));
@@ -583,6 +568,12 @@ fn parse_udp_connect_response(response: &[u8], transaction_id: u32) -> Result<u6
     if action == UDP_ERROR_ACTION {
         return Err(TrackerError::Tracker(
             String::from_utf8_lossy(&response[8..]).into_owned(),
+        ));
+    }
+
+    if response.len() < 16 {
+        return Err(TrackerError::Protocol(
+            "UDP tracker connect response was too short".to_string(),
         ));
     }
 
@@ -630,7 +621,7 @@ fn parse_udp_announce_response(
     transaction_id: u32,
     tracker_addr: SocketAddr,
 ) -> Result<TrackerResponse, TrackerError> {
-    if response.len() < 20 {
+    if response.len() < 8 {
         return Err(TrackerError::Protocol(
             "UDP tracker announce response was too short".to_string(),
         ));
@@ -647,6 +638,12 @@ fn parse_udp_announce_response(
     if action == UDP_ERROR_ACTION {
         return Err(TrackerError::Tracker(
             String::from_utf8_lossy(&response[8..]).into_owned(),
+        ));
+    }
+
+    if response.len() < 20 {
+        return Err(TrackerError::Protocol(
+            "UDP tracker announce response was too short".to_string(),
         ));
     }
 
@@ -815,6 +812,99 @@ mod tests {
         let (handle, _task) = NetworkSupervisor::spawn_with_config(&config);
         let lease = handle.try_lease().unwrap();
         (handle, lease)
+    }
+
+    #[test]
+    fn http_tracker_preserves_query_and_encoded_binary_fields() {
+        let query = format!(
+            "info_hash={}&peer_id=%2B&event=started",
+            super::encode_url_nn(&[0, 255, b'&'])
+        );
+        for (suffix, expected) in [
+            ("", "?"),
+            ("?", "?"),
+            ("#ignored", "?"),
+            ("?key=a%26b+c&x=2#ignored", "?key=a%26b+c&x=2&"),
+            ("?key=a&", "?key=a&"),
+            ("?key=a?", "?key=a?&"),
+        ] {
+            let base = "https://tracker.test/announce";
+            assert_eq!(
+                super::http_announce_url(&format!("{base}{suffix}"), &query),
+                format!("{base}{expected}info_hash=%00%FF%26&peer_id=%2B&event=started")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_tracker_receives_passkey_and_returns_peer() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with(&format!(
+                "GET /announce?key=a%26b&info_hash={}&peer_id=",
+                "%FF".repeat(20)
+            )));
+            assert!(line.contains("&left=42&numwant=50&compact=1&event=started HTTP/"));
+            loop {
+                line.clear();
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            stream.get_mut().write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nd8:intervali-1e12:min intervali-2e5:peers6:\x7f\x00\x00\x01\x1a\xe1e").await.unwrap();
+        });
+        let (_handle, lease) = unrestricted_network_lease();
+        let response = timeout(
+            Duration::from_secs(5),
+            announce_started(
+                &lease,
+                format!("http://{addr}/announce?key=a%26b#local"),
+                &[255; 20],
+                "abcdefghijklmnopqrst".into(),
+                51413,
+                42,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(
+            response.peers,
+            vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 6881))]
+        );
+        assert_eq!((response.interval, response.min_interval), (0, None));
+    }
+
+    #[test]
+    fn udp_tracker_short_errors_preserve_reason_and_validate_transaction() {
+        let mut packet = vec![0, 0, 0, 3, 0, 0, 0, 7];
+        packet.extend_from_slice(b"denied");
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 80));
+        for error in [
+            super::parse_udp_connect_response(&packet, 7).unwrap_err(),
+            super::parse_udp_announce_response(&packet, 7, addr).unwrap_err(),
+        ] {
+            assert!(matches!(error, TrackerError::Tracker(reason) if reason == "denied"));
+        }
+        assert!(matches!(
+            super::parse_udp_connect_response(&packet, 8),
+            Err(TrackerError::Protocol(_))
+        ));
+        for len in 0..20 {
+            let bytes = [0; 20];
+            assert!(super::parse_udp_announce_response(&bytes[..len], 0, addr).is_err());
+            if len < 16 {
+                assert!(super::parse_udp_connect_response(&bytes[..len], 0).is_err());
+            }
+        }
     }
 
     #[test]
@@ -1069,7 +1159,6 @@ mod tests {
     fn classify_http_tracker_error_surfaces_html_response_context() {
         let error = classify_http_tracker_error(
             TrackerError::Bencode(serde_bencode::Error::InvalidValue("invalid".to_string())),
-            b"<html><body>challenge</body></html>",
             StatusCode::OK,
             Some("text/html; charset=utf-8"),
         );
