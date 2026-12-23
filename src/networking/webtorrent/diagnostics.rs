@@ -34,9 +34,18 @@ pub(crate) fn record(event: &str, fields: impl FnOnce() -> serde_json::Value) {
         return;
     };
     let mut output = trace.output.lock().expect("RTC trace writer");
+    let mut fields = fields();
+    // Tracker paths and queries can both carry credentials.
+    if let Some(tracker) = fields.get_mut("tracker") {
+        *tracker = tracker
+            .as_str()
+            .and_then(|value| url::Url::parse(value).ok())
+            .map(|url| url.origin().ascii_serialization().into())
+            .unwrap_or_default();
+    }
     let row = serde_json::json!({
         "seq": output.1, "elapsed_us": trace.started.elapsed().as_micros(),
-        "event": event, "fields": fields(),
+        "event": event, "fields": fields,
     });
     output.1 += 1;
     if let Err(error) = writeln!(output.0, "{row}") {

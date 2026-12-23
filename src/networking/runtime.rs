@@ -920,6 +920,7 @@ fn build_default_generation_http_clients(
         socket_factory
             .configure_http_client(reqwest::Client::builder(), resolver.clone())
             .redirect(http_redirect_policy(http_ipv4, http_ipv6))
+            .referer(false)
             .user_agent(APP_USER_AGENT),
         http_ipv4,
         http_ipv6,

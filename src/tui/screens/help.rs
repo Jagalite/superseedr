@@ -849,7 +849,7 @@ fn build_help_items(settings: &Settings, app_state: &AppState) -> Vec<HelpItem> 
         "Private mode",
         if cfg!(target_arch = "wasm32") {
             "Browser simulation; no tracker or peer networking"
-        } else if cfg!(all(feature = "dht", feature = "pex")) {
+        } else if cfg!(any(feature = "dht", feature = "pex")) {
             "Normal public-tracker feature set"
         } else {
             "Private-tracker feature set with public discovery disabled"

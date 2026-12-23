@@ -767,6 +767,53 @@ impl TorrentState {
             && peer_addr.is_none_or(|addr| self.can_connect_to_peer(addr))
     }
 
+    // A magnet without metadata must not advertise itself as a seed.
+    pub(super) fn tracker_bytes_left(&self) -> u64 {
+        self.multi_file_info.as_ref().map_or(1, |layout| {
+            let piece_size = self
+                .torrent
+                .as_ref()
+                .map_or(0, |torrent| torrent.info.piece_length.max(0) as u64);
+            // Pure v2 layouts insert synthetic padding after each file.
+            if piece_size > 0
+                && self
+                    .torrent
+                    .as_ref()
+                    .is_some_and(|t| t.info.meta_version == Some(2) && t.info.pieces.is_empty())
+            {
+                let payload = layout
+                    .files
+                    .iter()
+                    .filter(|file| !file.is_padding)
+                    .map(|file| file.length)
+                    .sum::<u64>();
+                let verified = self
+                    .piece_manager
+                    .bitfield
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, status)| **status == PieceStatus::Done)
+                    .map(|(index, _)| self.get_piece_size(index as u32) as u64)
+                    .sum::<u64>();
+                return payload.saturating_sub(verified);
+            }
+            let verified = self
+                .piece_manager
+                .bitfield
+                .iter()
+                .enumerate()
+                .filter(|(_, status)| **status == PieceStatus::Done)
+                .map(|(index, _)| {
+                    layout
+                        .total_size
+                        .saturating_sub(index as u64 * piece_size)
+                        .min(piece_size)
+                })
+                .sum::<u64>();
+            layout.total_size.saturating_sub(verified)
+        })
+    }
+
     fn get_piece_size(&self, piece_index: u32) -> usize {
         if let Some(torrent) = &self.torrent {
             let piece_len = torrent.info.piece_length as u64;
@@ -802,6 +849,113 @@ impl TorrentState {
         }
     }
 
+    fn announce_due_trackers(&mut self, effects: &mut Vec<Effect>) {
+        // Tracker Announce Logic
+        for (url, tracker) in self.trackers.iter_mut() {
+            if self.now >= tracker.next_announce_time {
+                self.last_activity = TorrentActivity::AnnouncingToTracker;
+                let interval = if self.torrent_status == TorrentStatus::Done {
+                    tracker
+                        .seeding_interval
+                        .unwrap_or(Duration::from_secs(DEFAULT_ANNOUNCE_INTERVAL_SECS))
+                } else {
+                    tracker
+                        .leeching_interval
+                        .unwrap_or(Duration::from_secs(DEFAULT_ANNOUNCE_INTERVAL_SECS))
+                };
+                tracker.next_announce_time = self.now + interval;
+                effects.push(Effect::AnnounceToTracker { url: url.clone() });
+            }
+        }
+    }
+
+    fn check_completion(&mut self, notify_trackers: bool) -> Vec<Effect> {
+        if self.torrent_status == TorrentStatus::AwaitingMetadata
+            || self.torrent_status == TorrentStatus::Validating
+            || self.torrent_status == TorrentStatus::Done
+        {
+            return vec![Effect::DoNothing];
+        }
+
+        let is_complete = if self.piece_manager.piece_priorities.is_empty() {
+            self.piece_manager
+                .bitfield
+                .iter()
+                .all(|&s| s == PieceStatus::Done)
+        } else {
+            self.piece_manager
+                .bitfield
+                .iter()
+                .enumerate()
+                .all(|(i, status)| {
+                    if *status == PieceStatus::Done {
+                        return true;
+                    }
+                    self.piece_manager.piece_priorities[i] == EffectivePiecePriority::Skip
+                })
+        };
+
+        let has_pieces = !self.piece_manager.bitfield.is_empty();
+
+        if is_complete && has_pieces {
+            let mut effects = Vec::new();
+            self.torrent_status = TorrentStatus::Done;
+
+            self.piece_manager.need_queue.clear();
+            self.piece_manager.pending_queue.clear();
+            self.piece_manager.clear_assembly_buffers();
+            for peer in self.peers.values_mut() {
+                peer.pending_requests.clear();
+                peer.active_blocks.clear();
+                peer.inflight_requests = 0;
+
+                if peer.am_interested {
+                    peer.am_interested = false;
+                    effects.push(Effect::SendToPeer {
+                        peer_id: peer.ip_port.clone(),
+                        cmd: Box::new(TorrentCommand::NotInterested),
+                    });
+                }
+            }
+
+            // Validation discovers existing data, not a new download.
+            if !notify_trackers || self.is_paused {
+                return effects;
+            }
+
+            // Logic: Only send "event=completed" if we physically possess 100% of the bits.
+            // If we skipped files (Priority Mode), we are "Done" locally but not "Completed" globally.
+            let physically_complete = self
+                .piece_manager
+                .bitfield
+                .iter()
+                .all(|&s| s == PieceStatus::Done);
+
+            if physically_complete {
+                for (url, tracker) in self.trackers.iter_mut() {
+                    tracker.next_announce_time = self.now
+                        + tracker
+                            .seeding_interval
+                            .unwrap_or(Duration::from_secs(DEFAULT_ANNOUNCE_INTERVAL_SECS));
+                    effects.push(Effect::AnnounceCompleted { url: url.clone() });
+                }
+            } else {
+                // Priority Mode (Partial Completion): Just send a regular update so the tracker knows we stopped downloading.
+                for (url, tracker) in self.trackers.iter_mut() {
+                    tracker.next_announce_time = self.now
+                        + tracker
+                            .seeding_interval
+                            .unwrap_or(Duration::from_secs(DEFAULT_ANNOUNCE_INTERVAL_SECS));
+                    effects.push(Effect::AnnounceToTracker { url: url.clone() });
+                }
+            }
+
+            return effects;
+        }
+
+        vec![Effect::DoNothing]
+    }
+
     pub fn update(&mut self, action: Action) -> Vec<Effect> {
         match action {
             Action::TorrentManagerInit {
@@ -820,9 +974,7 @@ impl TorrentState {
                 let should_announce =
                     announce_immediately || self.torrent_status == TorrentStatus::AwaitingMetadata;
                 if should_announce {
-                    for url in self.trackers.keys() {
-                        effects.push(Effect::AnnounceToTracker { url: url.clone() });
-                    }
+                    effects.push(Effect::ConnectToPeersFromTrackers);
                     self.has_started_announce_sent = true;
                 }
 
@@ -920,24 +1072,7 @@ impl TorrentState {
                     return effects;
                 }
 
-                // Tracker Announce Logic
-                for (url, tracker) in self.trackers.iter_mut() {
-                    if self.now >= tracker.next_announce_time {
-                        self.last_activity = TorrentActivity::AnnouncingToTracker;
-                        let interval = if self.torrent_status == TorrentStatus::Done {
-                            tracker
-                                .seeding_interval
-                                .unwrap_or(Duration::from_secs(DEFAULT_ANNOUNCE_INTERVAL_SECS))
-                        } else {
-                            tracker
-                                .leeching_interval
-                                .unwrap_or(Duration::from_secs(DEFAULT_ANNOUNCE_INTERVAL_SECS))
-                        };
-                        tracker.next_announce_time = self.now + interval;
-                        effects.push(Effect::AnnounceToTracker { url: url.clone() });
-                    }
-                }
-
+                self.announce_due_trackers(&mut effects);
                 effects
             }
 
@@ -1015,82 +1150,7 @@ impl TorrentState {
                 }
             }
 
-            Action::CheckCompletion => {
-                if self.torrent_status == TorrentStatus::AwaitingMetadata
-                    || self.torrent_status == TorrentStatus::Validating
-                    || self.torrent_status == TorrentStatus::Done
-                {
-                    return vec![Effect::DoNothing];
-                }
-
-                let is_complete = if self.piece_manager.piece_priorities.is_empty() {
-                    self.piece_manager
-                        .bitfield
-                        .iter()
-                        .all(|&s| s == PieceStatus::Done)
-                } else {
-                    self.piece_manager
-                        .bitfield
-                        .iter()
-                        .enumerate()
-                        .all(|(i, status)| {
-                            if *status == PieceStatus::Done {
-                                return true;
-                            }
-                            self.piece_manager.piece_priorities[i] == EffectivePiecePriority::Skip
-                        })
-                };
-
-                let has_pieces = !self.piece_manager.bitfield.is_empty();
-
-                if is_complete && has_pieces {
-                    let mut effects = Vec::new();
-                    self.torrent_status = TorrentStatus::Done;
-
-                    self.piece_manager.need_queue.clear();
-                    self.piece_manager.pending_queue.clear();
-                    self.piece_manager.clear_assembly_buffers();
-                    for peer in self.peers.values_mut() {
-                        peer.pending_requests.clear();
-                        peer.active_blocks.clear();
-                        peer.inflight_requests = 0;
-
-                        if peer.am_interested {
-                            peer.am_interested = false;
-                            effects.push(Effect::SendToPeer {
-                                peer_id: peer.ip_port.clone(),
-                                cmd: Box::new(TorrentCommand::NotInterested),
-                            });
-                        }
-                    }
-
-                    // 4. NOTIFY TRACKER
-                    // Logic: Only send "event=completed" if we physically possess 100% of the bits.
-                    // If we skipped files (Priority Mode), we are "Done" locally but not "Completed" globally.
-                    let physically_complete = self
-                        .piece_manager
-                        .bitfield
-                        .iter()
-                        .all(|&s| s == PieceStatus::Done);
-
-                    if physically_complete {
-                        for (url, tracker) in self.trackers.iter_mut() {
-                            tracker.next_announce_time = self.now;
-                            effects.push(Effect::AnnounceCompleted { url: url.clone() });
-                        }
-                    } else {
-                        // Priority Mode (Partial Completion): Just send a regular update so the tracker knows we stopped downloading.
-                        for (url, tracker) in self.trackers.iter_mut() {
-                            tracker.next_announce_time = self.now;
-                            effects.push(Effect::AnnounceToTracker { url: url.clone() });
-                        }
-                    }
-
-                    return effects;
-                }
-
-                vec![Effect::DoNothing]
-            }
+            Action::CheckCompletion => self.check_completion(true),
 
             Action::AssignWork { peer_id } => {
                 if self.torrent_status == TorrentStatus::Validating {
@@ -2147,17 +2207,15 @@ impl TorrentState {
 
                 if let Some(tracker) = self.trackers.get_mut(&url) {
                     tracker.has_responded = true;
-                    let seeding_secs = if interval > 0 { interval + 1 } else { 1800 };
-                    tracker.seeding_interval = Some(Duration::from_secs(seeding_secs));
-
-                    let leeching_secs = min_interval.map(|m| m + 1).unwrap_or(60);
-                    tracker.leeching_interval = Some(Duration::from_secs(leeching_secs));
-
-                    let next_interval = if self.torrent_status != TorrentStatus::Done {
-                        tracker.leeching_interval.unwrap()
+                    // The minimum is a lower bound, not the periodic announce cadence.
+                    let seconds = interval.max(min_interval.unwrap_or_default());
+                    let next_interval = Duration::from_secs(if seconds == 0 {
+                        DEFAULT_ANNOUNCE_INTERVAL_SECS
                     } else {
-                        tracker.seeding_interval.unwrap()
-                    };
+                        seconds.min(u32::MAX as u64) + 1
+                    });
+                    tracker.seeding_interval = Some(next_interval);
+                    tracker.leeching_interval = Some(next_interval);
                     tracker.next_announce_time = self.now + next_interval;
                 }
 
@@ -2325,9 +2383,7 @@ impl TorrentState {
                         self.has_started_announce_sent = true;
                         effects.push(Effect::ConnectToPeersFromTrackers);
                     } else {
-                        for url in self.trackers.keys() {
-                            effects.push(Effect::AnnounceToTracker { url: url.clone() });
-                        }
+                        self.announce_due_trackers(&mut effects);
                     }
                 }
 
@@ -2337,7 +2393,7 @@ impl TorrentState {
                     });
                 }
 
-                effects.extend(self.update(Action::CheckCompletion));
+                effects.extend(self.check_completion(false));
                 effects.extend(self.update(Action::RecalculateChokes {
                     random_seed: self.now.elapsed().as_nanos() as u64,
                 }));
@@ -2551,9 +2607,14 @@ impl TorrentState {
 
                 effects.extend(self.update(Action::ConnectToWebSeeds));
 
-                for (url, tracker) in self.trackers.iter_mut() {
-                    tracker.next_announce_time = self.now + Duration::from_secs(60);
-                    effects.push(Effect::AnnounceToTracker { url: url.clone() });
+                if self.has_started_announce_sent {
+                    for (url, tracker) in self.trackers.iter_mut() {
+                        tracker.next_announce_time = self.now + Duration::from_secs(60);
+                        effects.push(Effect::AnnounceToTracker { url: url.clone() });
+                    }
+                } else {
+                    self.has_started_announce_sent = true;
+                    effects.push(Effect::ConnectToPeersFromTrackers);
                 }
 
                 let peers_to_connect: Vec<String> = std::mem::take(&mut self.last_known_peers)
@@ -2720,25 +2781,7 @@ impl TorrentState {
 
             Action::Shutdown => {
                 self.is_paused = true;
-                let left = if let Some(t) = &self.torrent {
-                    let completed = self
-                        .piece_manager
-                        .bitfield
-                        .iter()
-                        .filter(|&&s| s == PieceStatus::Done)
-                        .count();
-
-                    let total_len = if t.info.files.is_empty() {
-                        t.info.length
-                    } else {
-                        t.info.files.iter().map(|f| f.length).sum()
-                    };
-
-                    (total_len as usize).saturating_sub(completed * t.info.piece_length as usize)
-                } else {
-                    0
-                };
-
+                let left = self.tracker_bytes_left() as usize;
                 let tracker_urls: Vec<String> = self.trackers.keys().cloned().collect();
                 let uploaded = self.session_total_uploaded as usize;
                 let downloaded = self.session_total_downloaded as usize;
@@ -4396,6 +4439,7 @@ mod tests {
             .iter()
             .any(|e| matches!(e, Effect::AnnounceCompleted { .. }));
         assert!(announce_completed);
+        assert!(state.trackers["http://tracker"].next_announce_time > state.now);
     }
 
     // --- SCENARIO 7: Cleanup / Disconnect ---
@@ -6151,7 +6195,125 @@ mod tests {
     // In src/torrent_manager/state.rs, inside mod tests { ... }
 
     #[test]
-    fn test_manager_init_active_triggers_announce() {
+    fn tracker_bytes_left_counts_verified_tail_and_resumed_seed() {
+        let mut state = create_empty_state();
+        assert_eq!(state.tracker_bytes_left(), 1);
+        let mut torrent = create_dummy_torrent(2);
+        torrent.info.length = 16391;
+        state.torrent = Some(torrent);
+        state.multi_file_info = Some(MultiFileInfo {
+            files: vec![],
+            total_size: 16391,
+        });
+        state.piece_manager.bitfield = vec![PieceStatus::Need, PieceStatus::Done];
+        assert_eq!(state.tracker_bytes_left(), 16384);
+        state.piece_manager.bitfield[0] = PieceStatus::Done;
+        assert_eq!(state.tracker_bytes_left(), 0);
+        assert!(state
+            .update(Action::Shutdown)
+            .iter()
+            .any(|effect| matches!(effect, Effect::PrepareShutdown { left: 0, .. })));
+    }
+
+    #[test]
+    fn tracker_v2_excludes_synthetic_padding() {
+        let mut state = create_empty_state();
+        let mut torrent = create_dummy_torrent(0);
+        torrent.info.meta_version = Some(2);
+        torrent.info.file_tree = Some(
+            serde_bencode::from_bytes(
+                b"d1:ad0:d6:lengthi16391e11:pieces root32:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaeeee",
+            )
+            .unwrap(),
+        );
+        crate::torrent_file::parser::polyfill_v2_files(&mut torrent);
+        state.torrent = Some(torrent);
+        state.rebuild_multi_file_info();
+        state.rebuild_v2_mappings();
+        assert_eq!(state.tracker_bytes_left(), 16391);
+        state.piece_manager.bitfield = vec![PieceStatus::Done, PieceStatus::Need];
+        assert_eq!(state.tracker_bytes_left(), 7);
+        state.piece_manager.bitfield.reverse();
+        assert_eq!(state.tracker_bytes_left(), 16384);
+    }
+
+    #[test]
+    fn tracker_validation_never_reports_a_new_download_or_bypasses_deadlines() {
+        for (paused, started) in [(false, false), (true, false), (false, true)] {
+            let mut state = create_empty_state();
+            state.torrent = Some(create_dummy_torrent(1));
+            state.piece_manager.set_initial_fields(1, false);
+            state.torrent_status = TorrentStatus::Validating;
+            state.is_paused = paused;
+            state.has_started_announce_sent = started;
+            let deadline = state.now + Duration::from_secs(1800);
+            state.trackers.insert(
+                "https://tracker.test/announce".into(),
+                TrackerState {
+                    next_announce_time: deadline,
+                    leeching_interval: None,
+                    seeding_interval: None,
+                    has_responded: started,
+                },
+            );
+            let effects = state.update(Action::ValidationComplete {
+                completed_pieces: vec![0],
+            });
+            assert_eq!(state.torrent_status, TorrentStatus::Done);
+            assert!(!effects.iter().any(|e| matches!(
+                e,
+                Effect::AnnounceCompleted { .. } | Effect::AnnounceToTracker { .. }
+            )));
+            assert_eq!(
+                effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::ConnectToPeersFromTrackers)),
+                !paused && !started
+            );
+            assert_eq!(
+                state.trackers.values().next().unwrap().next_announce_time,
+                deadline
+            );
+        }
+    }
+
+    #[test]
+    fn tracker_schedule_respects_interval_and_minimum() {
+        let mut state = create_empty_state();
+        let url = "https://tracker.test/announce".to_string();
+        state.trackers.insert(
+            url.clone(),
+            TrackerState {
+                next_announce_time: state.now,
+                leeching_interval: None,
+                seeding_interval: None,
+                has_responded: false,
+            },
+        );
+        for (interval, min_interval, expected) in [
+            (900, None, 901),
+            (900, Some(60), 901),
+            (60, Some(900), 901),
+            (0, None, 60),
+            (u64::MAX, None, u32::MAX as u64 + 1),
+        ] {
+            state.update(Action::TrackerResponse {
+                url: url.clone(),
+                peers: vec![],
+                interval,
+                min_interval,
+            });
+            let tracker = &state.trackers[&url];
+            assert_eq!(
+                tracker.next_announce_time,
+                state.now + Duration::from_secs(expected)
+            );
+            assert_eq!(tracker.leeching_interval, tracker.seeding_interval);
+        }
+    }
+
+    #[test]
+    fn tracker_manager_init_active_triggers_started_announce() {
         // GIVEN: A clean state with one tracker configured.
         let mut state = create_empty_state();
         let tracker_url = "http://test.tracker".to_string();
@@ -6173,18 +6335,19 @@ mod tests {
 
         // THEN:
 
-        let announce_sent = effects
+        assert!(effects
             .iter()
-            .any(|e| matches!(e, Effect::AnnounceToTracker { url } if url == &tracker_url));
-        assert!(announce_sent, "Should trigger AnnounceToTracker.");
-
+            .any(|e| matches!(e, Effect::ConnectToPeersFromTrackers)));
+        assert!(!effects
+            .iter()
+            .any(|e| matches!(e, Effect::AnnounceToTracker { .. })));
         assert!(!state.is_paused);
     }
 
     // In src/torrent_manager/state.rs, inside mod tests { ... }
 
     #[test]
-    fn test_manager_init_paused_halts_activity() {
+    fn tracker_manager_init_paused_defers_started_until_resume() {
         // GIVEN: A clean state with one tracker configured.
         let mut state = create_empty_state();
         let tracker_url = "http://test.tracker".to_string();
@@ -6208,13 +6371,14 @@ mod tests {
 
         assert!(state.is_paused);
 
-        let network_activity = effects
+        assert!(!effects.iter().any(|e| matches!(
+            e,
+            Effect::AnnounceToTracker { .. } | Effect::ConnectToPeersFromTrackers
+        )));
+        let effects = state.update(Action::Resume);
+        assert!(effects
             .iter()
-            .any(|e| matches!(e, Effect::AnnounceToTracker { .. }));
-        assert!(
-            !network_activity,
-            "No network activity should be generated when starting paused."
-        );
+            .any(|e| matches!(e, Effect::ConnectToPeersFromTrackers)));
     }
 
     #[test]

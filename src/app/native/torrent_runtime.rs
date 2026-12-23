@@ -353,7 +353,7 @@ impl App {
             }
         };
 
-        #[cfg(all(feature = "dht", feature = "pex"))]
+        #[cfg(any(feature = "dht", feature = "pex"))]
         {
             if torrent.info.private == Some(1) {
                 let message = format!(
@@ -362,7 +362,7 @@ impl App {
                 );
                 tracing_event!(Level::ERROR, "{}", message);
                 self.app_state.system_error = Some(format!(
-                    "Private Torrent Rejected:'{}' This build (with DHT/PEX) is not safe for private trackers. Please use private builds for this torrent.",
+                    "Private Torrent Rejected:'{}' This build (with DHT or PEX) is not safe for private trackers. Please use private builds for this torrent.",
                     torrent.info.name
                 ));
                 return CommandIngestResult::Failed {

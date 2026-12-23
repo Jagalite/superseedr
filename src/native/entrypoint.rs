@@ -709,10 +709,10 @@ fn already_running_message() -> &'static str {
     "superseedr is already running."
 }
 
-#[cfg(all(feature = "dht", feature = "pex"))]
+#[cfg(any(feature = "dht", feature = "pex"))]
 fn private_client_leak_guard_message(config_path: &str) -> String {
     format!(
-        "\n!!!ERROR: POTENTIAL LEAK!!!\n---------------------------------\nYou are running the normal build of superseedr (with DHT/PEX enabled),\nbut your configuration file indicates you last used a private build.\n\nThis safety check prevents accidental use of forbidden features on private trackers.\n\nChoose an option:\n  1. If you want to use the PRIVATE build (for private trackers):\n     Install and run it:\n       cargo install superseedr --no-default-features\n       superseedr\n\n  2. If you want to switch back to the NORMAL build (for public trackers):\n     Manually edit your configuration file:\n       {config_path}\n     Change the line `private_client = true` to `private_client = false`\n     Then, run this normal build again.\n\nExiting to prevent potential tracker issues."
+        "\n!!!ERROR: POTENTIAL LEAK!!!\n---------------------------------\nYou are running the normal build of superseedr (with DHT or PEX enabled),\nbut your configuration file indicates you last used a private build.\n\nThis safety check prevents accidental use of forbidden features on private trackers.\n\nChoose an option:\n  1. If you want to use the PRIVATE build (for private trackers):\n     Install and run it:\n       cargo install superseedr --no-default-features\n       superseedr\n\n  2. If you want to switch back to the NORMAL build (for public trackers):\n     Manually edit your configuration file:\n       {config_path}\n     Change the line `private_client = true` to `private_client = false`\n     Then, run this normal build again.\n\nExiting to prevent potential tracker issues."
     )
 }
 
@@ -1121,7 +1121,7 @@ async fn run_with_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let mut client_configs = loaded_settings;
     let can_persist_startup_settings = !runtime_mode.is_shared_follower();
 
-    #[cfg(all(feature = "dht", feature = "pex"))]
+    #[cfg(any(feature = "dht", feature = "pex"))]
     {
         if client_configs.private_client {
             let config_path_str = config::shared_settings_path()
@@ -1133,14 +1133,14 @@ async fn run_with_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("{message}");
             tracing::error!(target: "superseedr",
                 config_path = %config_path_str,
-                "Potential leak guard triggered. You are running the normal build with DHT/PEX enabled, but your configuration indicates the private build was used previously. To continue safely, either install and run the private build with `cargo install superseedr --no-default-features`, or edit the configuration at {} and change `private_client = true` to `private_client = false`. Exiting to prevent potential tracker issues.",
+                "Potential leak guard triggered. You are running the normal build with DHT or PEX enabled, but your configuration indicates the private build was used previously. To continue safely, either install and run the private build with `cargo install superseedr --no-default-features`, or edit the configuration at {} and change `private_client = true` to `private_client = false`. Exiting to prevent potential tracker issues.",
                 config_path_str
             );
             std::process::exit(1);
         }
     }
 
-    #[cfg(not(all(feature = "dht", feature = "pex")))]
+    #[cfg(not(any(feature = "dht", feature = "pex")))]
     {
         if !client_configs.private_client {
             tracing::info!(target: "superseedr", "Setting private mode flag in configuration.");
@@ -2510,8 +2510,6 @@ fn process_cli_request(
     output_mode: OutputMode,
 ) -> io::Result<()> {
     if let Some(direct_input) = &cli.input {
-        #[cfg(all(feature = "dht", feature = "pex"))]
-        tracing::info!(target: "superseedr", "Processing direct input: {}", direct_input);
         let command_path = queue_direct_input_command(settings, direct_input)?;
         print_success(
             output_mode,
@@ -2544,7 +2542,6 @@ fn process_cli_request(
             };
             let mut offline_add_settings = settings.clone();
             for input in expand_add_inputs(inputs) {
-                tracing::info!(target: "superseedr", "Processing Add subcommand input: {}", input);
                 if *validated || download_path.is_some() {
                     let request = add_control_request_for_input(
                         &input,
@@ -4301,7 +4298,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(feature = "dht", feature = "pex"))]
+    #[cfg(any(feature = "dht", feature = "pex"))]
     fn private_client_leak_guard_message_includes_recovery_steps() {
         let message = private_client_leak_guard_message("/tmp/config.toml");
 

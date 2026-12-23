@@ -123,32 +123,10 @@ impl TorrentManager {
         }
     }
     fn rtc_counters(&self) -> Counters {
-        let left = self.state.multi_file_info.as_ref().map_or(1, |layout| {
-            let piece_size = self
-                .state
-                .torrent
-                .as_ref()
-                .map_or(0, |torrent| torrent.info.piece_length.max(0) as u64);
-            let verified = self
-                .state
-                .piece_manager
-                .bitfield
-                .iter()
-                .enumerate()
-                .filter(|(_, status)| **status == PieceStatus::Done)
-                .map(|(index, _)| {
-                    layout
-                        .total_size
-                        .saturating_sub(index as u64 * piece_size)
-                        .min(piece_size)
-                })
-                .sum::<u64>();
-            layout.total_size.saturating_sub(verified)
-        });
         Counters {
             uploaded: self.state.session_total_uploaded,
             downloaded: self.state.session_total_downloaded,
-            left,
+            left: self.state.tracker_bytes_left(),
         }
     }
     pub(super) fn rtc_announce(&mut self, url: &str, event: Option<Event>) -> bool {
@@ -236,7 +214,7 @@ impl TorrentManager {
                 }
             }
             Err(error) => {
-                tracing::debug!(%url, %error, "WebTorrent announce queue unavailable");
+                tracing::debug!(%error, "WebTorrent announce queue unavailable");
             }
         }
         true
@@ -267,12 +245,11 @@ impl TorrentManager {
                     self.pending_completion_announces.remove(&report.url);
                     self.completion_announce_scopes.remove(&report.url);
                 }
-                // State's downloading schedule reads min_interval. Preserve the WS interval there too.
                 self.apply_action(Action::TrackerResponse {
                     url: report.url,
                     peers: Vec::new(),
                     interval: seconds,
-                    min_interval: Some(seconds),
+                    min_interval: None,
                 });
                 self.start_pending_completion_announces();
             }
@@ -280,7 +257,7 @@ impl TorrentManager {
                 self.rtc.services.remove(&report.url);
                 self.pending_started_announces.remove(&report.url);
                 self.pending_completion_announces.remove(&report.url);
-                tracing::debug!(url = %report.url, %error, "WebTorrent tracker failed");
+                tracing::debug!(detail_bytes = error.len(), "WebTorrent tracker failed");
                 self.apply_action(Action::TrackerError { url: report.url });
             }
             Observation::Peer {

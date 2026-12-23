@@ -72,7 +72,7 @@ use crate::terminal_event::{
     Event as CrosstermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
 };
 use ratatui::layout::Layout;
-#[cfg(not(all(feature = "dht", feature = "pex")))]
+#[cfg(not(any(feature = "dht", feature = "pex")))]
 use ratatui::prelude::Stylize;
 use ratatui::prelude::{
     symbols, Alignment, Color, Constraint, Direction, Frame, Line, Modifier, Rect, Span, Style,
@@ -2014,14 +2014,14 @@ fn estimate_footer_left_content_width(app_state: &AppState, ctx: &ThemeContext) 
             APP_VERSION, new_version, fps_label, theme_label
         )
     } else {
-        #[cfg(all(feature = "dht", feature = "pex"))]
+        #[cfg(any(feature = "dht", feature = "pex"))]
         {
             format!(
                 "superseedr v{} | {} | {}",
                 APP_VERSION, fps_label, theme_label
             )
         }
-        #[cfg(not(all(feature = "dht", feature = "pex")))]
+        #[cfg(not(any(feature = "dht", feature = "pex")))]
         {
             format!(
                 "superseedr [PRIVATE] v{} | {} | {}",
@@ -2124,9 +2124,9 @@ pub fn draw_footer(
     let status_chunk = footer_layout[2];
 
     if show_branding {
-        #[cfg(all(feature = "dht", feature = "pex"))]
+        #[cfg(any(feature = "dht", feature = "pex"))]
         let current_dl_speed = *app_state.avg_download_history.last().unwrap_or(&0);
-        #[cfg(all(feature = "dht", feature = "pex"))]
+        #[cfg(any(feature = "dht", feature = "pex"))]
         let current_ul_speed = *app_state.avg_upload_history.last().unwrap_or(&0);
         let fx_enabled = ctx.theme.effects.enabled();
         let theme_name = theme_display_name(app_state, ctx);
@@ -2185,7 +2185,7 @@ pub fn draw_footer(
                 ),
             ])
         } else {
-            #[cfg(all(feature = "dht", feature = "pex"))]
+            #[cfg(any(feature = "dht", feature = "pex"))]
             {
                 let theme_display =
                     fit_theme_label(&format!("superseedr v{} | {} | ", APP_VERSION, fps_label));
@@ -2226,7 +2226,7 @@ pub fn draw_footer(
                     ),
                 ])
             }
-            #[cfg(not(all(feature = "dht", feature = "pex")))]
+            #[cfg(not(any(feature = "dht", feature = "pex")))]
             {
                 let theme_display = fit_theme_label(&format!(
                     "superseedr [PRIVATE] v{} | {} | ",

@@ -877,7 +877,7 @@ impl TorrentManager {
                         1,
                     );
                 }
-                event!(Level::DEBUG, %url, %error, "started announce failed");
+                event!(Level::DEBUG, %error, "started announce failed");
                 self.apply_action(Action::TrackerError { url });
             }
         }
@@ -920,17 +920,26 @@ impl TorrentManager {
         &mut self,
         scope_id: NetworkScopeId,
         url: String,
-        error: Option<String>,
+        result: Result<crate::tracker::TrackerResponse, String>,
     ) {
         if self.completion_announce_scopes.get(&url).copied() != Some(scope_id) {
             return;
         }
         self.completion_announce_scopes.remove(&url);
-        if let Some(error) = error {
-            event!(Level::DEBUG, %url, %error, "completion announce failed");
-            self.apply_action(Action::TrackerError { url });
-        } else {
-            self.pending_completion_announces.remove(&url);
+        match result {
+            Err(error) => {
+                event!(Level::DEBUG, %error, "completion announce failed");
+                self.apply_action(Action::TrackerError { url });
+            }
+            Ok(response) => {
+                self.pending_completion_announces.remove(&url);
+                self.apply_action(Action::TrackerResponse {
+                    url,
+                    peers: Vec::new(),
+                    interval: response.interval as u64,
+                    min_interval: response.min_interval.map(|seconds| seconds as u64),
+                });
+            }
         }
     }
 
@@ -1370,7 +1379,7 @@ impl TorrentManager {
                 match decode(t) {
                     Ok(decoded_url) => Some(decoded_url.into_owned()),
                     Err(e) => {
-                        event!(Level::DEBUG, tracker_url = %t, error = %e, "Failed to decode tracker URL from magnet link, skipping.");
+                        event!(Level::DEBUG, error = %e, "Failed to decode tracker URL from magnet link, skipping.");
                         None
                     }
                 }
@@ -4712,11 +4721,6 @@ impl TorrentManager {
 
                         TorrentCommand::MetadataRequest { peer_id, piece } => self.metadata_request(peer_id, piece),
                         TorrentCommand::MetadataTorrent(torrent, metadata_length) => {
-                            #[cfg(all(feature = "dht", feature = "pex"))]
-                            if torrent.info.private == Some(1) {
-                                break Ok(());
-                            }
-
                             if self.state.torrent.is_some() {
                                 continue;
                             }
@@ -4745,6 +4749,11 @@ impl TorrentManager {
                             };
 
                             if calculated_hash == self.state.info_hash {
+                                #[cfg(any(feature = "dht", feature = "pex"))]
+                                if torrent.info.private == Some(1) {
+                                    break Ok(());
+                                }
+
                                 #[cfg(target_arch = "wasm32")]
                                 if torrent.info.private == Some(1) || torrent.info.pieces.is_empty()
                                     || torrent.info.piece_length <= 0 || torrent.info.piece_length > 32 * 1024 * 1024 {
@@ -4762,6 +4771,7 @@ impl TorrentManager {
                                     hex::encode(&self.state.info_hash),
                                     hex::encode(&calculated_hash)
                                 );
+                                continue;
                             }
 
                             let manager_event_tx = self.manager_event_tx.clone();
@@ -4803,8 +4813,8 @@ impl TorrentManager {
                                 NetworkResult::StartedAnnounceFinished { url, result } => {
                                     self.handle_started_announce_result(scope_id, url, result);
                                 }
-                                NetworkResult::CompletionAnnounceFinished { url, error } => {
-                                    self.handle_completion_announce_result(scope_id, url, error);
+                                NetworkResult::CompletionAnnounceFinished { url, result } => {
+                                    self.handle_completion_announce_result(scope_id, url, result);
                                 }
                                 NetworkResult::UnresponsivePeer(peer_ip_port) => {
                                     self.apply_action(Action::PeerConnectionFailed { peer_addr: peer_ip_port });
@@ -5967,7 +5977,26 @@ mod resource_tests {
             Some(replacement.scope().id())
         );
 
-        manager.handle_completion_announce_result(replacement.scope().id(), url.clone(), None);
+        manager.state.trackers = build_tracker_state_map([url.clone()], manager.state.now);
+        manager.handle_completion_announce_result(
+            replacement.scope().id(),
+            url.clone(),
+            Ok(crate::tracker::TrackerResponse {
+                failure_reason: None,
+                warning_message: None,
+                interval: 1800,
+                min_interval: Some(60),
+                tracker_id: None,
+                complete: 1,
+                incomplete: 0,
+                peers: vec![],
+            }),
+        );
+        assert!(manager.state.trackers[&url].has_responded);
+        assert_eq!(
+            manager.state.trackers[&url].next_announce_time,
+            manager.state.now + Duration::from_secs(1801)
+        );
         assert!(!manager.pending_completion_announces.contains(&url));
         assert!(!manager.completion_announce_scopes.contains_key(&url));
 
@@ -7667,6 +7696,15 @@ mod resource_tests {
             let _ = manager.run(false).await;
         });
 
+        // Unrelated private metadata must neither stop the manager nor publish a load.
+        let mut unrelated = torrent.clone();
+        unrelated.info.private = Some(1);
+        unrelated.info_dict_bencode = b"d7:privatei1ee".to_vec();
+        torrent_tx
+            .send(TorrentCommand::MetadataTorrent(Box::new(unrelated), 14))
+            .await
+            .unwrap();
+
         torrent_tx
             .send(TorrentCommand::MetadataTorrent(
                 Box::new(torrent.clone()),
@@ -7678,7 +7716,9 @@ mod resource_tests {
         let first_event = tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 match manager_event_rx.recv().await {
-                    Some(ManagerEvent::MetadataLoaded { .. }) => break true,
+                    Some(ManagerEvent::MetadataLoaded { torrent, .. }) => {
+                        break torrent.info.private.is_none()
+                    }
                     Some(_) => continue,
                     None => break false,
                 }
