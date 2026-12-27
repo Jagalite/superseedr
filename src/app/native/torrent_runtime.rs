@@ -242,6 +242,10 @@ impl App {
     }
 
     pub(super) fn drain_latest_torrent_metrics(&mut self) {
+        self.drain_torrent_metrics_at(None);
+    }
+
+    pub(super) fn drain_torrent_metrics_at(&mut self, frame: Option<Instant>) {
         let mut changed = false;
         let batch_started_with_incomplete_torrents =
             has_effectively_incomplete_torrents(&self.app_state);
@@ -287,6 +291,9 @@ impl App {
                     .startup_completion_suppressed_hashes
                     .contains(info_hash)
             });
+        let live_order_changed = frame.is_some_and(|at| {
+            UiTelemetry::advance_rates(&mut self.app_state, at, self.client_configs.live_rates)
+        });
         if changed {
             // Keep RSS derived recomputation off the hot metrics path.
             // Full recompute is done on structural RSS changes (preview/filter/history/add/remove/search/edit).
@@ -294,6 +301,13 @@ impl App {
                 &mut self.app_state,
                 select_upload_priority_if_all_complete,
             );
+        } else if live_order_changed
+            && matches!(
+                self.app_state.torrent_sort.0,
+                TorrentSortColumn::Down | TorrentSortColumn::Up
+            )
+        {
+            self.sort_and_filter_torrent_list();
         }
 
         if !completion_events.is_empty() {

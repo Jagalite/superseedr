@@ -92,8 +92,8 @@ pub(crate) fn advance_ui_effects_for_elapsed(
         .map(|torrent| {
             (
                 (torrent.peers_discovered_this_tick as f64 / 10.0).clamp(0.0, 1.0) * 0.18,
-                file_activity_wave_steps_per_second(torrent.smoothed_download_speed_bps),
-                file_activity_wave_steps_per_second(torrent.smoothed_upload_speed_bps),
+                file_activity_wave_steps_per_second(torrent.display_speed()[0]),
+                file_activity_wave_steps_per_second(torrent.display_speed()[1]),
             )
         })
         .unwrap_or_else(|| {
@@ -222,12 +222,12 @@ pub(crate) fn sort_and_filter_torrent_list_state(app_state: &mut AppState) {
                 .latest_state
                 .torrent_name
                 .cmp(&b_torrent.latest_state.torrent_name),
-            TorrentSortColumn::Down => b_torrent
-                .smoothed_download_speed_bps
-                .cmp(&a_torrent.smoothed_download_speed_bps),
-            TorrentSortColumn::Up => b_torrent
-                .smoothed_upload_speed_bps
-                .cmp(&a_torrent.smoothed_upload_speed_bps),
+            TorrentSortColumn::Down => {
+                b_torrent.display_speed()[0].cmp(&a_torrent.display_speed()[0])
+            }
+            TorrentSortColumn::Up => {
+                b_torrent.display_speed()[1].cmp(&a_torrent.display_speed()[1])
+            }
             TorrentSortColumn::Progress => {
                 let calc_progress = |t: &TorrentDisplayState| -> f64 {
                     if t.latest_state.number_of_pieces_total == 0 {

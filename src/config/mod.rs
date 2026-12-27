@@ -216,6 +216,9 @@ pub struct WebTorrentIceServer {
     pub credential: String,
 }
 
+mod live_rates;
+pub use live_rates::{LiveRates, RateWindow, RefreshInterval, RefreshRates};
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -250,6 +253,8 @@ pub struct Settings {
     #[serde(alias = "layout")]
     pub ui_layout_mode: UiLayoutMode,
     pub ui_refresh_rate: DataRate,
+    #[serde(default, skip_serializing_if = "LiveRates::is_default")]
+    pub live_rates: LiveRates,
     /// Restore and save graph history across sessions.
     pub persist_graph_history: bool,
     pub peer_stream_visualization: PeerStreamVisualization,
@@ -300,6 +305,7 @@ impl Default for Settings {
             ui_custom_theme: None,
             ui_layout_mode: UiLayoutMode::default(),
             ui_refresh_rate: DataRate::default(),
+            live_rates: LiveRates::default(),
             persist_graph_history: true,
             peer_stream_visualization: PeerStreamVisualization::default(),
             disk_health_visualization: DiskHealthVisualization::default(),

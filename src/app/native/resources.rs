@@ -4,6 +4,7 @@
 //! Native resources execution. Runtime resources remain owned by `App`.
 
 use super::*;
+use crate::telemetry::live::LiveSystemSample;
 
 impl App {
     pub(super) fn wake_lag_peer_throttle_floor(&self, base_peer_limit: usize) -> usize {
@@ -291,6 +292,67 @@ impl App {
         self.app_state.last_tuning_limits = state.last_tuning_limits.clone();
         self.app_state.baseline_speed_ema = state.baseline_speed_ema;
         self.app_state.tuning_countdown = self.tuning_controller.countdown_secs();
+    }
+}
+
+/// Opt-in subsecond readings must not reset the one-second sampler's CPU baseline.
+#[derive(Default)]
+pub(super) struct DisplaySystemSampler {
+    system: Option<System>,
+    previous: Option<(Instant, SystemTelemetrySnapshot)>,
+    memory_only: Option<System>,
+}
+
+impl DisplaySystemSampler {
+    pub(super) fn sample(&mut self, now: Instant, read_cpu: bool) -> LiveSystemSample {
+        if !read_cpu {
+            return LiveSystemSample {
+                cpu: None,
+                ram: self.sample_memory(),
+            };
+        }
+        if let Some((when, _)) = self.previous {
+            if now.saturating_duration_since(when) < sysinfo::MINIMUM_CPU_UPDATE_INTERVAL {
+                return LiveSystemSample {
+                    cpu: None,
+                    ram: self.sample_memory(),
+                };
+            }
+        }
+        let system = self.system.get_or_insert_with(System::new);
+        let Some(snapshot) =
+            sample_system_telemetry(system, self.previous.map(|(_, s)| s).unwrap_or_default())
+        else {
+            return LiveSystemSample::default();
+        };
+        // Warm the CPU baseline without showing a spurious zero on first use.
+        let previous = self.previous.replace((now, snapshot));
+        LiveSystemSample {
+            cpu: previous.map(|_| snapshot.cpu_usage),
+            ram: Some((snapshot.ram_usage_percent, snapshot.app_ram_usage)),
+        }
+    }
+
+    fn sample_memory(&mut self) -> Option<(f32, u64)> {
+        // Memory is a gauge. A RAM-only update must not advance either CPU baseline.
+        let system = self.memory_only.get_or_insert_with(|| {
+            let mut system = System::new();
+            system.refresh_memory();
+            system
+        });
+        let bytes = process_physical_footprint().or_else(|| {
+            let pid = sysinfo::get_current_pid().ok()?;
+            system.refresh_processes_specifics(
+                sysinfo::ProcessesToUpdate::Some(&[pid]),
+                true,
+                sysinfo::ProcessRefreshKind::nothing()
+                    .with_memory()
+                    .without_tasks(),
+            );
+            system.process(pid).map(|process| process.memory())
+        })?;
+        let total = system.total_memory();
+        (total > 0).then(|| (bytes as f32 / total as f32 * 100.0, bytes))
     }
 }
 

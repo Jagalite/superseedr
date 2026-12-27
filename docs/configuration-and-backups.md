@@ -342,3 +342,110 @@ Graph range selectors adapt to the current panel's available history. `AUTO` and
 `1m` are always available; larger ranges appear when samples extend beyond the
 preceding range. Idle (zero-valued) samples count as history. Keyboard navigation
 skips hidden ranges, and unavailable selections display the `1m` view.
+
+## Live dashboard metrics
+
+In the local terminal, use `[` and `]` to lower or raise the target FPS.
+Press `C` and select **Metrics Profile** under **UI**.
+Use the left and right arrows or Space to cycle choices. Press `r` then `Y` to
+reset the selected setting. Resetting the profile restores all metric defaults.
+
+- **Default** refreshes speeds, peer and block activity, and short-range graphs
+  at the configured FPS. It uses a one-second rolling window for speeds.
+  CPU, RAM and measured FPS update once per second by default.
+- **Classic** restores the manager's smoothed rates, the original one-second
+  aggregates, and the committed graph and event histories.
+- **Custom** appears when the individual choices differ from both presets.
+  Switching profiles replaces all custom metric choices.
+
+| Display | Default refresh | What the number represents |
+|---|---|---|
+| Network, torrent and peer speeds | Match FPS | Bits transferred over the last second, divided by elapsed time |
+| Disk speed and IOPS | Match FPS | Bits submitted and operations finished over the last second, divided by elapsed time |
+| Peer and block streams | Match FPS | Committed history plus events in the current second |
+| Short-range graphs | Match FPS | A scrolling view with a live endpoint |
+| CPU and RAM | 1 s | The latest process sample |
+| Measured FPS | 1 s | Actual frames drawn divided by elapsed time |
+| Saved history | Fixed at 1 s | One observation per second, rolled into longer periods |
+
+One-second windows smooth short bursts while keeping the display responsive.
+The CPU and RAM defaults reuse the existing system sample and avoid extra
+system calls. A one-second FPS reading makes skipped frames easier to spot.
+History keeps a fixed time scale when the target FPS changes.
+
+Use **Speed windows** to choose how much activity goes into each rate. Choose
+**All Speed Windows** to change the five windows together, or edit network,
+torrent, peer, disk and disk IOPS independently. **Instantaneous** uses the
+latest frame interval. Other windows sum the activity across whole frame
+intervals and divide by the elapsed time, including idle time. Disk throughput
+counts bytes submitted for reading or writing. IOPS counts finished operations.
+
+The network and disk counters can move on different frames. For example,
+a write request can reach the dashboard before the next torrent snapshot
+reports the downloaded block. A transfer rate can also include duplicate
+blocks, while progress counts verified data. Different windows and refresh
+intervals can make the sum of the visible rows differ from the network total.
+
+The shortest window is one frame. A 250 ms preference takes three frames at
+10 FPS (300 ms), one frame at 1 FPS (1 s), and one frame at 0.25 FPS (4 s).
+The details pane shows the effective duration. Changing FPS preserves the saved
+preference and starts a new window. The display uses the observations available
+during warm-up. A delayed frame counts as one longer measurement.
+
+Use **Refresh intervals** to choose how often each result appears. A slower refresh
+holds the last value while the window keeps moving. For example, a one-second
+window refreshed every 250 ms includes the last second at each update. An
+instantaneous window refreshed every second only shows the latest frame and can
+miss a short burst. Select a window at least as long as the refresh interval
+to see every interval represented. A Classic speed uses its original cadence
+and hides its refresh control.
+
+Peer and block streams preview the unfinished second on the selected torrent.
+Graphs through the one-hour view scroll between committed points and show a
+live right edge. Larger ranges retain their original rollups. CPU readings
+use a minimum 250 ms interval. RAM can follow the configured FPS independently.
+Subsecond readings use a separate sampler.
+Measured FPS counts actual draws. Idle redraws may be skipped and Zen mode
+retains its one-frame-per-second limit.
+
+### Configuration example
+
+In shared mode these preferences follow the shared UI settings. Omitted keys
+use their defaults. With all defaults selected, the application omits the
+`live_rates` section when saving. This example shows instantaneous disk and
+peer speeds, a longer torrent window and a half-second graph refresh.
+
+```toml
+[live_rates]
+network = "Sec1"
+torrent = "Sec2"
+peer = "Instantaneous"
+disk = "Instantaneous"
+iops = "Ms500"
+
+[live_rates.refresh]
+network = "MatchFps"
+torrent = "MatchFps"
+peer = "MatchFps"
+disk = "MatchFps"
+iops = "MatchFps"
+peer_stream = "MatchFps"
+block_stream = "MatchFps"
+graph = "Ms500"
+cpu = "Sec1"
+ram = "Sec1"
+fps = "Sec1"
+```
+
+Both groups accept `Ms100`, `Ms250`, `Ms500`, `Sec1`, `Sec2`, `Sec5` and
+`Sec10`. Windows also accept `Instantaneous` and `Classic`. Refresh intervals
+also accept `MatchFps`, with `Classic` available for streams and graphs.
+
+The local UI measures the activity it receives. If a manager coalesces several
+snapshots, their byte difference lands in one observed interval. The UI cannot
+recover the original timing or missing disk and stream events. History,
+session totals, tuning, manager scheduling, the browser and attached clients
+keep their existing data sources.
+
+The [metric review](tui-metrics-review.md) maps each reading to its source and
+explains how to check the calculations.

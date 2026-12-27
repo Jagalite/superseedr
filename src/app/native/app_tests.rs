@@ -1491,17 +1491,59 @@ fn draw_scheduler_recovers_from_late_timer_wakeups() {
     assert!(next_draw_time < start + interval + Duration::from_millis(1));
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[test]
+fn live_native_memory_sampling_is_independent_of_cpu_warmup() {
+    let mut sampler = super::DisplaySystemSampler::default();
+    let now = Instant::now();
+    let memory = sampler.sample(now, false);
+    assert!(memory.cpu.is_none());
+    assert!(memory
+        .ram
+        .is_some_and(|(percent, bytes)| percent.is_finite() && bytes > 0));
+    let first_cpu = sampler.sample(now, true);
+    assert!(first_cpu.cpu.is_none());
+    assert!(first_cpu
+        .ram
+        .is_some_and(|(percent, bytes)| percent.is_finite() && bytes > 0));
+    assert!(sampler
+        .sample(now + Duration::from_millis(10), false)
+        .cpu
+        .is_none());
+    // An early CPU request cannot publish the warm-up reading either.
+    assert!(sampler.sample(now, true).cpu.is_none());
+}
+
 #[test]
 fn ui_fps_counter_measures_drawn_frames_per_second() {
-    let mut ui = UiState::default();
+    use crate::telemetry::ui_telemetry::UiTelemetry;
+    let mut state = AppState {
+        data_rate: DataRate::Rate60s,
+        ..Default::default()
+    };
     let start = Instant::now();
-
-    ui.record_drawn_frame(start);
+    let mut settings = crate::config::LiveRates::default();
+    state.live_metrics.start(start, state.data_rate, settings);
+    state.ui.record_drawn_frame(start);
+    // 44 actual draws in 60 nominal time slots, including skipped frames.
+    let second = state.data_rate.frame_interval() * 60;
     for frame in 1..=44 {
-        ui.record_drawn_frame(start + Duration::from_secs_f64(frame as f64 / 44.0));
+        let now = start + (second * frame) / 44;
+        UiTelemetry::advance_rates(&mut state, now, settings);
+        assert!(state.ui.measured_fps.is_none());
+        state.ui.record_drawn_frame(now);
     }
+    assert!((state.ui.measured_fps.unwrap() - 44.0).abs() < 0.001);
 
-    assert_eq!(ui.measured_fps, Some(44.0));
+    settings.refresh.fps = crate::config::RefreshInterval::MatchFps;
+    let at = start + second + state.data_rate.frame_interval();
+    UiTelemetry::advance_rates(&mut state, at, settings);
+    state.ui.record_drawn_frame(at);
+    assert!(state.ui.measured_fps.is_none());
+    let next = at + state.data_rate.frame_interval();
+    UiTelemetry::advance_rates(&mut state, next, settings);
+    state.ui.record_drawn_frame(next);
+    assert!((state.ui.measured_fps.unwrap() - 60.0).abs() < 0.001);
 }
 
 #[test]
@@ -3370,6 +3412,47 @@ async fn randomized_client_port_binds_an_ephemeral_port_and_preserves_the_mode()
     assert_ne!(app.client_configs.client_port, 0);
     assert!(app.client_configs.randomize_client_port);
 
+    let _ = app.shutdown_tx.send(());
+}
+
+#[tokio::test]
+async fn live_metric_edits_preserve_fps_and_leave_managers_alone() {
+    let _guard = lock_shared_env();
+    let _temp_paths = configure_temp_app_paths_for_test();
+    let mut app = App::new(
+        crate::config::Settings {
+            client_port: 0,
+            ui_refresh_rate: DataRate::Rate1s,
+            ..Default::default()
+        },
+        AppRuntimeMode::Normal,
+    )
+    .await
+    .expect("create app");
+    let (tx, mut rx) = mpsc::channel(2);
+    app.torrent_manager_command_txs.insert(vec![7; 20], tx);
+    app.app_state.data_rate = DataRate::Rate60s;
+    let mut settings = app.client_configs.clone();
+    settings.live_rates.peer = crate::config::RateWindow::Instantaneous;
+    settings.live_rates.refresh.disk = crate::config::RefreshInterval::Ms250;
+    app.apply_config_update_from_ui(settings.clone()).await;
+
+    assert_eq!(app.app_state.data_rate, DataRate::Rate60s);
+    assert_eq!(app.client_configs.ui_refresh_rate, DataRate::Rate60s);
+    assert_eq!(app.client_configs.live_rates, settings.live_rates);
+    assert!(matches!(
+        rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+
+    let mut settings = app.client_configs.clone();
+    settings.ui_refresh_rate = DataRate::Rate4s;
+    app.apply_config_update_from_ui(settings).await;
+    assert_eq!(app.app_state.data_rate, DataRate::Rate4s);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(ManagerCommand::SetDataRate(250))
+    ));
     let _ = app.shutdown_tx.send(());
 }
 
@@ -8427,6 +8510,71 @@ async fn healthy_probe_requests_manager_recovery_but_does_not_flip_ui_until_metr
         Some(expected_hash.as_str())
     );
 
+    let _ = app.shutdown_tx.send(());
+}
+
+#[tokio::test]
+async fn live_frames_count_coalesced_and_closed_watch_updates_once() {
+    let _guard = lock_shared_env();
+    let _temp_paths = configure_temp_app_paths_for_test();
+    let mut app = App::new(
+        crate::config::Settings {
+            client_port: 0,
+            ui_refresh_rate: DataRate::Rate4s,
+            ..Default::default()
+        },
+        AppRuntimeMode::Normal,
+    )
+    .await
+    .unwrap();
+    let start = Instant::now();
+    let at = |ms| Some(start + Duration::from_millis(ms));
+    let state = &mut app.app_state;
+    state
+        .live_metrics
+        .start(start, state.data_rate, app.client_configs.live_rates);
+    let hash = vec![12; 20];
+    let initial = TorrentMetrics {
+        info_hash: hash.clone(),
+        number_of_pieces_total: 10,
+        ..Default::default()
+    };
+    state
+        .torrents
+        .insert(hash.clone(), TorrentDisplayState::default());
+    let (tx, rx) = watch::channel(initial.clone());
+    app.torrent_metric_watch_rxs.insert(hash.clone(), rx);
+    let send = |bytes| {
+        tx.send(TorrentMetrics {
+            session_total_downloaded: bytes,
+            bytes_downloaded_this_tick: 1,
+            download_speed_bps: 42,
+            ..initial.clone()
+        })
+        .unwrap()
+    };
+    send(2);
+    send(7);
+    app.drain_torrent_metrics_at(at(50));
+    assert_eq!(app.app_state.session_total_downloaded, 7);
+    send(10);
+    app.drain_torrent_metrics_at(at(250));
+    assert_eq!(app.app_state.display_rates().network[0], 320);
+    assert_eq!(app.app_state.torrents[&hash].display_speed()[0], 320);
+    send(14);
+    drop(tx);
+    app.drain_torrent_metrics_at(at(500));
+    assert!(!app.torrent_metric_watch_rxs.contains_key(&hash));
+    assert_eq!(app.app_state.display_rates().network[0], 224);
+    assert_eq!(
+        app.app_state.torrents[&hash].smoothed_download_speed_bps,
+        42
+    );
+    app.drain_torrent_metrics_at(at(600));
+    assert_eq!(app.app_state.display_rates().network[0], 224);
+    app.drain_torrent_metrics_at(at(1500));
+    assert_eq!(app.app_state.display_rates().network[0], 0);
+    assert_eq!(app.app_state.session_total_downloaded, 14);
     let _ = app.shutdown_tx.send(());
 }
 

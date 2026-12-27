@@ -16,9 +16,12 @@ use crate::tui::formatters::{
 };
 use crate::tui::layout::config::{calculate_config_layout, ConfigLayoutKind};
 use crate::tui::screen_context::ScreenContext;
+use crate::tui::state::MetricSetting;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::prelude::{Frame, Line, Modifier, Span, Style};
 use ratatui::widgets::{Block, Borders, Padding, Paragraph, Wrap};
+
+mod live;
 
 const UNLIMITED_RATE_LIMIT_BPS: u64 = crate::config::UNLIMITED_RATE_LIMIT_BPS;
 
@@ -94,6 +97,8 @@ enum ConfigCategory {
     Downloads,
     Network,
     Ui,
+    SpeedWindows,
+    Refresh,
 }
 
 impl ConfigCategory {
@@ -103,11 +108,20 @@ impl ConfigCategory {
             Self::Downloads => "Downloads",
             Self::Network => "Network",
             Self::Ui => "UI",
+            Self::SpeedWindows => "Speed windows",
+            Self::Refresh => "Refresh intervals",
         }
     }
 
     fn all() -> &'static [Self] {
-        &[Self::Network, Self::Paths, Self::Downloads, Self::Ui]
+        &[
+            Self::Network,
+            Self::Paths,
+            Self::Downloads,
+            Self::Ui,
+            Self::SpeedWindows,
+            Self::Refresh,
+        ]
     }
 }
 
@@ -137,7 +151,7 @@ struct ConfigSettingDescriptor {
 }
 
 fn config_setting_descriptors() -> &'static [ConfigSettingDescriptor] {
-    &[
+    const ITEMS: &[ConfigSettingDescriptor] = &[
         ConfigSettingDescriptor {
             item: ConfigItem::ClientPort,
             category: ConfigCategory::Network,
@@ -222,6 +236,24 @@ fn config_setting_descriptors() -> &'static [ConfigSettingDescriptor] {
             control: ConfigControlKind::Enum,
             scope: ConfigScope::Shared,
         },
+        live::descriptor(MetricSetting::Profile, "Metrics Profile"),
+        live::descriptor(MetricSetting::AllWindows, "All Speed Windows"),
+        live::descriptor(MetricSetting::NetworkWindow, "Network Speed Window"),
+        live::descriptor(MetricSetting::TorrentWindow, "Torrent Speed Window"),
+        live::descriptor(MetricSetting::PeerWindow, "Peer Speed Window"),
+        live::descriptor(MetricSetting::DiskWindow, "Disk Speed Window"),
+        live::descriptor(MetricSetting::IopsWindow, "Disk IOPS Window"),
+        live::descriptor(MetricSetting::NetworkRefresh, "Network Speed"),
+        live::descriptor(MetricSetting::TorrentRefresh, "Torrent Speeds"),
+        live::descriptor(MetricSetting::PeerRefresh, "Peer Speeds"),
+        live::descriptor(MetricSetting::DiskRefresh, "Disk Speed"),
+        live::descriptor(MetricSetting::IopsRefresh, "Disk IOPS"),
+        live::descriptor(MetricSetting::PeerStream, "Peer Stream"),
+        live::descriptor(MetricSetting::BlockStream, "Block Stream"),
+        live::descriptor(MetricSetting::Graph, "Activity Graphs"),
+        live::descriptor(MetricSetting::Cpu, "CPU Usage"),
+        live::descriptor(MetricSetting::Ram, "RAM Usage"),
+        live::descriptor(MetricSetting::Fps, "Measured FPS"),
         ConfigSettingDescriptor {
             item: ConfigItem::AlwaysShowAddLocationPrompt,
             category: ConfigCategory::Downloads,
@@ -243,7 +275,8 @@ fn config_setting_descriptors() -> &'static [ConfigSettingDescriptor] {
             control: ConfigControlKind::RateLimit,
             scope: ConfigScope::Shared,
         },
-    ]
+    ];
+    ITEMS
 }
 
 fn descriptor_for_item(item: ConfigItem) -> &'static ConfigSettingDescriptor {
@@ -830,6 +863,7 @@ fn value_for_item(item: ConfigItem, settings: &Settings) -> String {
                 "Disabled".to_string()
             }
         }
+        ConfigItem::Live(metric) => metric.label(settings.live_rates).to_string(),
         ConfigItem::UiLayoutMode => settings.ui_layout_mode.label().to_string(),
         ConfigItem::GlobalDownloadLimit => format_limit_bps(settings.global_download_limit_bps),
         ConfigItem::GlobalUploadLimit => format_limit_bps(settings.global_upload_limit_bps),
@@ -897,6 +931,11 @@ fn config_item_is_dirty(item: ConfigItem, draft: &Settings, applied: &Settings) 
         ConfigItem::WatchFolder => draft.watch_folder != applied.watch_folder,
         ConfigItem::AlwaysShowAddLocationPrompt => {
             draft.always_show_add_location_prompt != applied.always_show_add_location_prompt
+        }
+        ConfigItem::Live(metric) => {
+            let mut next = applied.live_rates;
+            metric.copy_from(&mut next, draft.live_rates);
+            next != applied.live_rates
         }
         ConfigItem::UiLayoutMode => draft.ui_layout_mode != applied.ui_layout_mode,
         ConfigItem::GlobalDownloadLimit => {
@@ -1032,6 +1071,7 @@ pub(crate) fn merge_config_item_into_current(
             update.default_download_folder = draft.default_download_folder.clone();
         }
         ConfigItem::WatchFolder => update.watch_folder = draft.watch_folder.clone(),
+        ConfigItem::Live(metric) => metric.copy_from(&mut update.live_rates, draft.live_rates),
         ConfigItem::UiLayoutMode => update.ui_layout_mode = draft.ui_layout_mode,
         ConfigItem::AlwaysShowAddLocationPrompt => {
             update.always_show_add_location_prompt = draft.always_show_add_location_prompt;
@@ -1300,6 +1340,10 @@ fn reduce_config_action(
                         !settings_edit.always_show_add_location_prompt;
                     result.effects.push(ConfigEffect::ApplySettings);
                 }
+                ConfigItem::Live(metric) => {
+                    metric.cycle(&mut settings_edit.live_rates, true);
+                    result.effects.push(ConfigEffect::ApplySettings);
+                }
                 ConfigItem::UiLayoutMode => {
                     settings_edit.ui_layout_mode = settings_edit.ui_layout_mode.next();
                     result.effects.push(ConfigEffect::ApplySettings);
@@ -1451,6 +1495,9 @@ fn reduce_config_action(
                     settings_edit.always_show_add_location_prompt =
                         default_settings.always_show_add_location_prompt;
                 }
+                ConfigItem::Live(metric) => {
+                    metric.copy_from(&mut settings_edit.live_rates, default_settings.live_rates)
+                }
                 ConfigItem::UiLayoutMode => {
                     settings_edit.ui_layout_mode = default_settings.ui_layout_mode;
                 }
@@ -1470,6 +1517,10 @@ fn reduce_config_action(
         ConfigAction::IncreaseSelected => {
             result.consumed = true;
             match items[*selected_index] {
+                ConfigItem::Live(metric) => {
+                    metric.cycle(&mut settings_edit.live_rates, true);
+                    result.effects.push(ConfigEffect::ApplySettings);
+                }
                 ConfigItem::UiLayoutMode => {
                     settings_edit.ui_layout_mode = settings_edit.ui_layout_mode.next();
                     result.effects.push(ConfigEffect::ApplySettings);
@@ -1495,6 +1546,10 @@ fn reduce_config_action(
         ConfigAction::DecreaseSelected => {
             result.consumed = true;
             match items[*selected_index] {
+                ConfigItem::Live(metric) => {
+                    metric.cycle(&mut settings_edit.live_rates, false);
+                    result.effects.push(ConfigEffect::ApplySettings);
+                }
                 ConfigItem::UiLayoutMode => {
                     settings_edit.ui_layout_mode = settings_edit.ui_layout_mode.previous();
                     result.effects.push(ConfigEffect::ApplySettings);
@@ -1748,6 +1803,7 @@ enum ConfigListRow {
 fn config_item_is_visible(item: ConfigItem, settings: &Settings) -> bool {
     let binding = &settings.network_binding;
     match item {
+        ConfigItem::Live(metric) => metric.visible(settings.live_rates),
         ConfigItem::NetworkInterface => binding.mode == NetworkBindingMode::Interface,
         ConfigItem::NetworkIpv4Address => {
             binding.mode == NetworkBindingMode::LocalAddress && binding.enable_ipv4
@@ -2004,10 +2060,32 @@ fn render_settings_pane(
                     render_ctx.shared_mode,
                     render_ctx.shared_follower,
                 );
-                f.render_widget(
-                    Paragraph::new(config_setting_row_line(*item, is_highlighted, locked, ctx)),
-                    *row_area,
-                );
+                let mut line = config_setting_row_line(*item, is_highlighted, locked, ctx);
+                if let ConfigItem::Live(metric) = item {
+                    let rates = if locked {
+                        render_ctx.screen.settings.live_rates
+                    } else {
+                        render_ctx.settings.live_rates
+                    };
+                    let available = usize::from(row_area.width).saturating_sub(line.width());
+                    let label = match metric.label(rates) {
+                        full @ "Instantaneous" if full.len() + 2 > available => "Instant",
+                        full => full,
+                    };
+                    let room = available.saturating_sub(label.len());
+                    if room >= 2 {
+                        line.push_span(Span::raw(" ".repeat(room)));
+                        line.push_span(Span::styled(
+                            label,
+                            ctx.apply(Style::default().fg(if is_highlighted {
+                                ctx.state_selected()
+                            } else {
+                                ctx.theme.semantic.subtext0
+                            })),
+                        ));
+                    }
+                }
+                f.render_widget(Paragraph::new(line), *row_area);
             }
         }
     }
@@ -2195,6 +2273,7 @@ fn build_setting_detail_lines(
         ConfigItem::DefaultDownloadFolder | ConfigItem::WatchFolder => {
             build_path_detail_lines(item, render_ctx, width)
         }
+        ConfigItem::Live(metric) => live::details(render_ctx, metric, width),
         ConfigItem::UiLayoutMode => build_layout_detail_lines(render_ctx, width),
         ConfigItem::AlwaysShowAddLocationPrompt => {
             build_confirm_add_detail_lines(render_ctx, width)
@@ -2890,23 +2969,7 @@ fn build_rate_detail_lines(
     } else {
         draft_settings.global_upload_limit_bps
     };
-    let current = if download {
-        render_ctx
-            .screen
-            .ui
-            .avg_download_history
-            .last()
-            .copied()
-            .unwrap_or(0)
-    } else {
-        render_ctx
-            .screen
-            .ui
-            .avg_upload_history
-            .last()
-            .copied()
-            .unwrap_or(0)
-    };
+    let current = render_ctx.screen.ui.display_rates().network[usize::from(!download)];
     let effective = if download {
         render_ctx.screen.ui.effective_download_limit_bps
     } else {
@@ -4007,8 +4070,11 @@ mod tests {
             .map(|descriptor| descriptor.item)
             .collect::<Vec<_>>();
 
-        assert_eq!(described_items.len(), ConfigItem::iter().count());
-        for item in ConfigItem::iter() {
+        let available = ConfigItem::iter()
+            .chain(MetricSetting::iter().map(ConfigItem::Live))
+            .collect::<Vec<_>>();
+        assert_eq!(described_items.len(), available.len());
+        for item in available {
             assert!(
                 described_items.contains(&item),
                 "missing config descriptor for {item:?}"
@@ -5531,6 +5597,95 @@ mod tests {
         assert!(update.always_show_add_location_prompt);
         assert_eq!(update.client_port, applied.client_port);
         assert_eq!(active_pane, ConfigPane::Settings);
+    }
+
+    #[test]
+    fn live_details_show_the_effective_frame_floor_and_hide_inactive_refresh_settings() {
+        use crate::app::DataRate;
+        use crate::config::RateWindow;
+        let mut settings = Settings::default();
+        settings.live_rates.disk = RateWindow::Ms250;
+        settings.live_rates.network = RateWindow::Classic;
+        settings.live_rates.torrent = RateWindow::Instantaneous;
+        assert!(!config_item_is_visible(
+            ConfigItem::Live(MetricSetting::NetworkRefresh),
+            &settings
+        ));
+        assert!(config_item_is_visible(
+            ConfigItem::Live(MetricSetting::DiskRefresh),
+            &settings
+        ));
+        for (fps, width, height, expected) in [
+            (DataRate::Rate10s, 125, 34, "3 frames (0.300 s)"),
+            (DataRate::Rate1s, 68, 22, "1 frame (1.000 s)"),
+            (DataRate::RateQuarter, 85, 43, "1 frame (4.000 s)"),
+        ] {
+            let mut state = AppState {
+                data_rate: fps,
+                ..Default::default()
+            };
+            crate::tui::events::open_config_screen_state(&mut state, &settings);
+            let items = &state.ui.config.items;
+            let selected_index = items
+                .iter()
+                .position(|item| *item == ConfigItem::Live(MetricSetting::DiskWindow))
+                .unwrap();
+            let dht = DhtStatus::default();
+            let wave = DhtWaveTelemetry::default();
+            let theme = test_theme_context();
+            let screen = ScreenContext::new(&state, &dht, &wave, &settings, &theme);
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    draw(
+                        frame,
+                        &screen,
+                        ConfigDrawState {
+                            settings: &settings,
+                            selected_index,
+                            items,
+                            active_pane: ConfigPane::Details,
+                            editing: &None,
+                            reset_confirmation: &None,
+                        },
+                    )
+                })
+                .unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(text.contains("Disk Speed Window"), "{text}");
+            assert!(text.contains("250 ms"), "{text}");
+            assert!(text.contains(expected), "{text}");
+            if width == 125 {
+                let (_, row) = text.split_once("Torrent Speed Window").unwrap();
+                assert!(row.trim_start().starts_with("Instant"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn live_window_merge_changes_only_the_selected_metric() {
+        use crate::config::RateWindow;
+        let current = Settings::default();
+        let mut draft = current.clone();
+        draft.live_rates.disk = RateWindow::Instantaneous;
+        draft.live_rates.network = RateWindow::Sec10;
+        let updated = merge_config_item_into_current(
+            &draft,
+            &current,
+            ConfigItem::Live(MetricSetting::DiskWindow),
+            false,
+        );
+        assert_eq!(updated.live_rates.disk, RateWindow::Instantaneous);
+        assert_eq!(updated.live_rates.network, current.live_rates.network);
+        assert_eq!(updated.ui_refresh_rate, current.ui_refresh_rate);
+        assert_eq!(RateWindow::Classic.cycle(false), RateWindow::Sec10);
+        assert_eq!(RateWindow::Sec10.cycle(true), RateWindow::Classic);
     }
 
     #[test]

@@ -31,7 +31,9 @@ impl App {
             return true;
         }
 
-        if Self::disk_health_has_current_signal(app_state) {
+        if Self::disk_health_has_current_signal(app_state)
+            || crate::tui::screens::normal::graph_animation_active(app_state)
+        {
             return true;
         }
 
@@ -75,11 +77,8 @@ impl App {
     }
 
     pub(super) fn disk_health_has_current_signal(app_state: &AppState) -> bool {
-        app_state.avg_disk_read_bps > 0
-            || app_state.avg_disk_write_bps > 0
-            || app_state.read_iops > 0
-            || app_state.write_iops > 0
-            || app_state.max_disk_backoff_this_tick_ms > 0
+        let rates = app_state.display_rates();
+        rates.disk != [0, 0] || rates.iops != [0, 0] || app_state.max_disk_backoff_this_tick_ms > 0
     }
 
     #[cfg(test)]
@@ -112,8 +111,7 @@ impl App {
         torrent: &TorrentDisplayState,
         now: Instant,
     ) -> bool {
-        if torrent.smoothed_download_speed_bps > 0
-            || torrent.smoothed_upload_speed_bps > 0
+        if torrent.display_speed() != [0, 0]
             || torrent.disk_read_speed_bps > 0
             || torrent.disk_write_speed_bps > 0
             || torrent.peers_discovered_this_tick > 0

@@ -24,7 +24,6 @@ pub(super) const PORT_REBIND_DHT_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) const INCOMING_PEER_HANDSHAKE_QUEUE_SIZE: usize = 1024;
 pub(super) const PORT_FAMILY_HIGHLIGHT_DURATION: Duration = Duration::from_millis(450);
 pub(super) const DUAL_STACK_EPHEMERAL_BIND_ATTEMPTS: usize = 16;
-pub(super) const UI_FPS_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 pub(super) const UI_RESPONSIVENESS_EMA_ALPHA: f64 = 0.35;
 pub(super) const WAKE_LAG_PEER_THROTTLE_BAD_RATIO: f64 = 0.25;
 pub(super) const WAKE_LAG_PEER_THROTTLE_BAD_MIN_DELAY: Duration = Duration::from_millis(20);

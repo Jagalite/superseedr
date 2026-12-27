@@ -51,7 +51,11 @@ pub(crate) fn apply_settings_projection(
     if old.ui_theme != effective.ui_theme {
         state.theme = Theme::builtin(effective.ui_theme);
     }
-    state.data_rate = effective.ui_refresh_rate;
+    // The bracket keys update the running rate before the next checkpoint.
+    // Applying an unrelated preference must preserve that live selection.
+    if old.ui_refresh_rate != effective.ui_refresh_rate {
+        state.data_rate = effective.ui_refresh_rate;
+    }
     if old.global_download_limit_bps != effective.global_download_limit_bps {
         state.effective_download_limit_bps = effective.global_download_limit_bps;
     }

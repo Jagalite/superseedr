@@ -64,6 +64,7 @@ impl App {
         self.startup_version_checker();
 
         let mut sys = System::new();
+        let mut display_system = DisplaySystemSampler::default();
 
         let mut stats_interval = time::interval(Duration::from_secs(1));
         let mut network_history_persist_interval =
@@ -91,6 +92,13 @@ impl App {
         self.reschedule_status_dump_deadline();
 
         let mut next_draw_time = Instant::now();
+        if terminal.is_some() {
+            self.app_state.live_metrics.start(
+                next_draw_time,
+                self.app_state.data_rate,
+                self.client_configs.live_rates,
+            );
+        }
         let mut requested_peer_view = None;
         while !self.app_state.should_quit {
             let local_peer_view = should_sync_peer_manager_view(&self.app_state.mode);
@@ -160,6 +168,11 @@ impl App {
                     let event = observation.event;
                     self.handle_manager_event(event);
                     self.app_state.ui.needs_redraw = true;
+                    // A new burst can arrive during the normal idle backoff.
+                    // Check it within one frame without forcing an extra paint.
+                    if terminal.is_some() && matches!(self.app_state.mode, AppMode::Normal) {
+                        next_draw_time = next_draw_time.min(Instant::now() + current_target_framerate);
+                    }
                 }
                 status_changed = self.dht_status_rx.changed() => {
                     if status_changed.is_ok() {
@@ -315,7 +328,12 @@ impl App {
                         frame_started_at,
                         current_target_framerate,
                     );
-                    self.drain_latest_torrent_metrics();
+                    self.drain_torrent_metrics_at(terminal.is_some().then_some(frame_started_at));
+                    if terminal.is_some() {
+                        UiTelemetry::refresh_views(&mut self.app_state, frame_started_at, |read_cpu| {
+                            display_system.sample(frame_started_at, read_cpu)
+                        });
+                    }
                     self.sync_dht_peer_slot_usage();
                     self.sync_network_activation_status_to_journal();
                     let normal_animation_active = if matches!(self.app_state.mode, AppMode::Normal)
@@ -357,8 +375,12 @@ impl App {
                         );
                         self.app_state.ui.needs_redraw = false;
                     } else if matches!(self.app_state.mode, AppMode::Normal) || terminal.is_none() {
-                        next_draw_time = frame_started_at
+                        let idle = frame_started_at
                             + Self::normal_idle_frame_check_interval(current_target_framerate);
+                        next_draw_time = self.app_state.live_metrics.idle_deadline(
+                            idle,
+                            self.app_state.data_rate,
+                        );
                     }
                 }
             }

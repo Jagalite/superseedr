@@ -90,6 +90,28 @@ pub enum FileBrowserMode {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, EnumIter)]
+pub enum MetricSetting {
+    Profile,
+    AllWindows,
+    NetworkWindow,
+    TorrentWindow,
+    PeerWindow,
+    DiskWindow,
+    IopsWindow,
+    NetworkRefresh,
+    TorrentRefresh,
+    PeerRefresh,
+    DiskRefresh,
+    IopsRefresh,
+    PeerStream,
+    BlockStream,
+    Graph,
+    Cpu,
+    Ram,
+    Fps,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, EnumIter)]
 pub enum ConfigItem {
     ClientPort,
@@ -104,6 +126,9 @@ pub enum ConfigItem {
     DefaultDownloadFolder,
     WatchFolder,
     UiLayoutMode,
+    // The native TUI adds the individual metrics. Other hosts keep the base menu.
+    #[strum(disabled)]
+    Live(MetricSetting),
     AlwaysShowAddLocationPrompt,
     GlobalDownloadLimit,
     GlobalUploadLimit,

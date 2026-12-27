@@ -181,8 +181,8 @@ pub(crate) fn advance_dht_wave_state(
 pub(crate) fn disk_health_phase_speed(app_state: &AppState) -> f64 {
     match app_state.ui.visualization_focus.disk_health {
         DiskHealthVisualization::Classic => {
-            let download_bps = app_state.avg_download_history.last().copied().unwrap_or(0) as f64;
-            let upload_bps = app_state.avg_upload_history.last().copied().unwrap_or(0) as f64;
+            let [download_bps, upload_bps] =
+                app_state.display_rates().network.map(|bps| bps as f64);
             let total_bps = download_bps + upload_bps;
             if total_bps <= 0.0 {
                 return DISK_IDLE_WOBBLE_PHASE_SPEED;
@@ -203,9 +203,8 @@ pub(crate) fn disk_health_phase_speed(app_state: &AppState) -> f64 {
                     .min(DISK_MAX_TRANSFER_PHASE_SPEED)
         }
         DiskHealthVisualization::SeekPendulum | DiskHealthVisualization::StorageDial => {
-            let disk_bps = app_state
-                .avg_disk_read_bps
-                .saturating_add(app_state.avg_disk_write_bps) as f64;
+            let [read, write] = app_state.display_rates().disk;
+            let disk_bps = read.saturating_add(write) as f64;
             let rate_signal = disk_bps / (disk_bps + DISK_PHASE_RATE_MIDPOINT_BPS);
             rate_signal * DISK_MAX_TRANSFER_PHASE_SPEED
         }

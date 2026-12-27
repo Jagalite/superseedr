@@ -67,14 +67,14 @@ pub fn torrent_has_download_activity(app_state: &AppState) -> bool {
     app_state
         .torrents
         .values()
-        .any(|t| t.smoothed_download_speed_bps > 0)
+        .any(|t| t.display_speed()[0] > 0 || t.smoothed_download_speed_bps > 0)
 }
 
 pub fn torrent_has_upload_activity(app_state: &AppState) -> bool {
     app_state
         .torrents
         .values()
-        .any(|t| t.smoothed_upload_speed_bps > 0)
+        .any(|t| t.display_speed()[1] > 0 || t.smoothed_upload_speed_bps > 0)
 }
 
 /// Restored seeds look incomplete until their check finishes, so while startup is rolling
@@ -119,8 +119,8 @@ fn torrent_speed_column_width(app_state: &AppState, column_id: ColumnId) -> u16 
         .torrents
         .values()
         .map(|torrent| match column_id {
-            ColumnId::DownSpeed => torrent.smoothed_download_speed_bps,
-            ColumnId::UpSpeed => torrent.smoothed_upload_speed_bps,
+            ColumnId::DownSpeed => torrent.display_speed()[0],
+            ColumnId::UpSpeed => torrent.display_speed()[1],
             ColumnId::Status | ColumnId::Name => 0,
         })
         .map(format_speed)
@@ -259,7 +259,7 @@ pub fn peer_has_download_activity(app_state: &AppState) -> bool {
                 .latest_state
                 .peers
                 .iter()
-                .any(|peer| peer.download_speed_bps > 0)
+                .any(|peer| torrent.display_peer_speed(peer)[0] > 0 || peer.download_speed_bps > 0)
         })
 }
 
@@ -273,7 +273,7 @@ pub fn peer_has_upload_activity(app_state: &AppState) -> bool {
                 .latest_state
                 .peers
                 .iter()
-                .any(|peer| peer.upload_speed_bps > 0)
+                .any(|peer| torrent.display_peer_speed(peer)[1] > 0 || peer.upload_speed_bps > 0)
         })
 }
 

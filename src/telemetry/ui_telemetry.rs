@@ -79,6 +79,9 @@ impl UiTelemetry {
         state.global_disk_read_history_log.truncate(100);
         if let Some(torrent) = state.torrents.get_mut(info_hash) {
             torrent.bytes_read_this_tick += bytes;
+            if let Some(live) = state.live_metrics.collecting() {
+                live.disk[0] += bytes;
+            }
             for op in samples {
                 torrent.disk_read_history_log.push_front(*op);
             }
@@ -98,6 +101,9 @@ impl UiTelemetry {
         state.global_disk_write_history_log.truncate(100);
         if let Some(torrent) = state.torrents.get_mut(info_hash) {
             torrent.bytes_written_this_tick += bytes;
+            if let Some(live) = state.live_metrics.collecting() {
+                live.disk[1] += bytes;
+            }
             for op in samples {
                 torrent.disk_write_history_log.push_front(*op);
             }
@@ -119,6 +125,9 @@ impl UiTelemetry {
             );
         }
         state.reads_completed_this_tick += count as u32;
+        if let Some(live) = state.live_metrics.collecting() {
+            live.iops[0] += count as u64;
+        }
     }
 
     pub(crate) fn record_writes_finished(
@@ -135,6 +144,9 @@ impl UiTelemetry {
             );
         }
         state.writes_completed_this_tick += count as u32;
+        if let Some(live) = state.live_metrics.collecting() {
+            live.iops[1] += count as u64;
+        }
     }
 
     /// Completion latency is measured from write start, not block receipt.
@@ -340,6 +352,11 @@ impl UiTelemetry {
 
         display_state.smoothed_download_speed_bps = display_state.latest_state.download_speed_bps;
         display_state.smoothed_upload_speed_bps = display_state.latest_state.upload_speed_bps;
+        app_state.live_metrics.observe_transfer(
+            display_state,
+            [downloaded_delta, uploaded_delta],
+            &message.peers,
+        );
         display_state.latest_state.peers = message.peers;
         display_state.latest_state.availability_revision = message.availability_revision;
 
@@ -378,6 +395,9 @@ impl UiTelemetry {
         }
         // Counters and histories describe one second even when system sampling is throttled.
         Self::aggregate_second_tick(app_state);
+        if app_state.live_metrics.collecting().is_some() {
+            app_state.live_metrics.committed_at = Some(Instant::now());
+        }
         crate::telemetry::session_stats::observe(app_state);
         app_state.session_stats.observe_activity(
             app_state.session_total_uploaded,
