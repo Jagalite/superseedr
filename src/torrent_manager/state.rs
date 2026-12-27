@@ -1559,10 +1559,14 @@ impl TorrentState {
                 self.timed_out_peers.remove(&peer_id);
                 self.pending_failures.retain(|failed| failed != &peer_id);
 
+                let mut effects = Vec::new();
                 if let Some(peer) = self.peers.get_mut(&peer_id) {
                     if !peer.successfully_connected {
                         peer.successfully_connected = true;
                         peer.connection_count = peer.connection_count.saturating_add(1);
+                        effects.push(Effect::EmitManagerEvent(ManagerEvent::PeerConnected {
+                            info_hash: self.info_hash.clone(),
+                        }));
                     }
                 }
 
@@ -1573,9 +1577,7 @@ impl TorrentState {
                 self.number_of_successfully_connected_peers = self.peers.len();
                 self.refresh_peer_admission_guard();
 
-                vec![Effect::EmitManagerEvent(ManagerEvent::PeerConnected {
-                    info_hash: self.info_hash.clone(),
-                })]
+                effects
             }
 
             Action::UploadQueueFull { peer_id } => {
@@ -3691,6 +3693,20 @@ mod tests {
         let mut state = create_empty_state();
         let peer_addr: SocketAddr = "203.0.113.31:6881".parse().expect("valid peer address");
         let peer_id = peer_addr.to_string();
+        let success = || Action::PeerSuccessfullyConnected {
+            peer_id: peer_id.clone(),
+        };
+        let connected_events = |effects: Vec<Effect>| {
+            effects
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        Effect::EmitManagerEvent(ManagerEvent::PeerConnected { .. })
+                    )
+                })
+                .count()
+        };
         let (first_tx, _first_rx) = mpsc::channel(1);
         state.update(Action::RegisterPeer {
             peer_id: peer_id.clone(),
@@ -3698,12 +3714,8 @@ mod tests {
             tx: first_tx,
         });
 
-        state.update(Action::PeerSuccessfullyConnected {
-            peer_id: peer_id.clone(),
-        });
-        state.update(Action::PeerSuccessfullyConnected {
-            peer_id: peer_id.clone(),
-        });
+        assert_eq!(connected_events(state.update(success())), 1);
+        assert_eq!(connected_events(state.update(success())), 0);
         assert_eq!(state.peers[&peer_id].connection_count, 1);
 
         state.update(Action::PeerDisconnected {
@@ -3716,6 +3728,7 @@ mod tests {
             .expect("departed session totals");
         assert_eq!(departed.connection_count, 1);
         assert_eq!(departed.disconnect_count, 1);
+        assert_eq!(connected_events(state.update(success())), 0);
 
         let (second_tx, _second_rx) = mpsc::channel(1);
         state.update(Action::RegisterPeer {
@@ -3723,7 +3736,7 @@ mod tests {
             peer_addr: Some(peer_addr),
             tx: second_tx,
         });
-        state.update(Action::PeerSuccessfullyConnected { peer_id });
+        assert_eq!(connected_events(state.update(success())), 1);
         assert_eq!(state.peers[&peer_addr.to_string()].connection_count, 2);
 
         state.update(Action::Pause);
