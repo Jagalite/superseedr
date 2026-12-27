@@ -715,6 +715,14 @@ pub(crate) fn open_config_screen_state(app_state: &mut AppState, settings: &Sett
     *app_state.ui.config.settings_edit = settings.clone();
     app_state.ui.config.selected_index = 0;
     app_state.ui.config.items = ConfigItem::iter().collect();
+    #[cfg(not(target_arch = "wasm32"))]
+    if app_state.attached_queue_counts.is_none() {
+        app_state
+            .ui
+            .config
+            .items
+            .extend(super::state::MetricSetting::iter().map(ConfigItem::Live));
+    }
     app_state.ui.config.active_pane = ConfigPane::Settings;
     app_state.ui.config.editing = None;
     app_state.ui.config.network_interface_selection_pending = false;
@@ -998,6 +1006,106 @@ mod tests {
                 ConfigNetworkInterfaceRefresh::OnOpen
             )]
         ));
+    }
+
+    #[test]
+    fn live_metric_menu_applies_each_choice_and_resets_only_the_selected_field() {
+        use crate::config::{LiveRates, RateWindow, RefreshInterval};
+        use crate::tui::state::MetricSetting;
+
+        let mut state = AppState {
+            screen_area: Rect::new(0, 0, 120, 36),
+            ..Default::default()
+        };
+        let mut settings = Settings::default();
+        open_config_screen_state(&mut state, &settings);
+        let press = |state: &mut AppState, settings: &Settings, metric, key, follower| {
+            state.ui.config.selected_index = state
+                .ui
+                .config
+                .items
+                .iter()
+                .position(|item| *item == ConfigItem::Live(metric))
+                .unwrap();
+            let event = Event::Key(KeyEvent::new(key, KeyModifiers::NONE));
+            let effects = reduce_event(event, state, settings, follower);
+            match effects.as_slice() {
+                [RuntimeEffect::ApplyConfig(new)] => Some(*new.clone()),
+                [] => None,
+                _ => panic!("metric edits must produce at most one settings update"),
+            }
+        };
+        for metric in MetricSetting::iter() {
+            let updated = press(&mut state, &settings, metric, KeyCode::Right, false).unwrap();
+            assert_ne!(updated.live_rates, settings.live_rates, "{metric:?}");
+            assert_eq!(updated.ui_refresh_rate, settings.ui_refresh_rate);
+            let restored = press(&mut state, &updated, metric, KeyCode::Left, false).unwrap();
+            assert_eq!(restored.live_rates, settings.live_rates, "{metric:?}");
+            assert!(press(&mut state, &settings, metric, KeyCode::Right, true).is_none());
+        }
+        settings = press(
+            &mut state,
+            &settings,
+            MetricSetting::DiskRefresh,
+            KeyCode::Char(' '),
+            false,
+        )
+        .unwrap();
+        assert_eq!(settings.live_rates.refresh.disk, RefreshInterval::Ms100);
+        settings = press(
+            &mut state,
+            &settings,
+            MetricSetting::AllWindows,
+            KeyCode::Right,
+            false,
+        )
+        .unwrap();
+        let r = settings.live_rates;
+        assert_eq!(
+            [r.network, r.disk, r.iops, r.torrent, r.peer],
+            [RateWindow::Sec2; 5]
+        );
+        assert_eq!(r.refresh.disk, RefreshInterval::Ms100);
+        assert!(press(
+            &mut state,
+            &settings,
+            MetricSetting::PeerWindow,
+            KeyCode::Char('r'),
+            false
+        )
+        .is_none());
+        settings = press(
+            &mut state,
+            &settings,
+            MetricSetting::PeerWindow,
+            KeyCode::Char('Y'),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            settings.live_rates,
+            LiveRates {
+                peer: RateWindow::Sec1,
+                ..r
+            }
+        );
+        settings = press(
+            &mut state,
+            &settings,
+            MetricSetting::Profile,
+            KeyCode::Right,
+            false,
+        )
+        .unwrap();
+        assert_eq!(settings.live_rates, LiveRates::classic());
+        state.attached_queue_counts = Some([0; 3]);
+        open_config_screen_state(&mut state, &settings);
+        assert!(!state
+            .ui
+            .config
+            .items
+            .iter()
+            .any(|item| matches!(item, ConfigItem::Live(_))));
     }
 
     #[test]

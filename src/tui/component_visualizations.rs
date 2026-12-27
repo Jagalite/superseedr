@@ -28,9 +28,9 @@ pub(crate) struct DiskHealthSignals {
 
 impl DiskHealthSignals {
     pub(crate) fn from_app(app_state: &AppState) -> Self {
-        let net_total_bps = app_state.avg_download_history.last().copied().unwrap_or(0)
-            + app_state.avg_upload_history.last().copied().unwrap_or(0);
-        let disk_total_bps = app_state.avg_disk_read_bps + app_state.avg_disk_write_bps;
+        let rates = app_state.display_rates();
+        let net_total_bps = rates.network[0].saturating_add(rates.network[1]);
+        let disk_total_bps = rates.disk[0].saturating_add(rates.disk[1]);
         let throughput_gap = if net_total_bps == 0 {
             0.0
         } else {
@@ -43,8 +43,8 @@ impl DiskHealthSignals {
                 .max(app_state.disk_health_peak_hold)
                 .clamp(0.0, 1.0),
             throughput_gap,
-            read_signal: normalize_disk_rate(app_state.avg_disk_read_bps),
-            write_signal: normalize_disk_rate(app_state.avg_disk_write_bps),
+            read_signal: normalize_disk_rate(rates.disk[0]),
+            write_signal: normalize_disk_rate(rates.disk[1]),
             state_level: app_state.disk_health_state_level.min(3),
             phase: app_state.disk_health_phase,
             active: disk_total_bps > 0,

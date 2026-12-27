@@ -104,6 +104,7 @@ pub struct AppState {
     pub rss_runtime: RssRuntimeState,
     pub rss_derived: RssDerivedState,
     pub data_rate: DataRate,
+    pub(crate) live_metrics: crate::telemetry::live::LiveMetrics,
     pub theme: Theme,
     pub custom_theme_name: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]

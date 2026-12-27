@@ -159,6 +159,11 @@ impl Default for TorrentMetrics {
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct TorrentDisplayState {
+    // Derived display data belongs to this torrent lifetime, never to a manager snapshot.
+    #[serde(skip)]
+    pub(crate) live: Option<Box<crate::telemetry::live::TorrentRates>>,
+    #[serde(skip)]
+    pub(crate) live_streams: Option<Box<crate::telemetry::live::StreamHistory>>,
     pub latest_state: TorrentMetrics,
     pub added_at_unix_secs: Option<u64>,
     pub file_preview_tree: Vec<RawNode<TorrentPreviewPayload>>,

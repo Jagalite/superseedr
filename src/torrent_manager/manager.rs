@@ -4401,7 +4401,6 @@ impl TorrentManager {
                         let client_id_clone = self.settings.client_id.clone();
                         let diagnostic_handle = self.diagnostics.clone();
 
-                        let _ = self.manager_event_tx.try_send(ManagerEvent::PeerConnected { info_hash: self.state.info_hash.clone() });
                         event!(
                             Level::TRACE,
                             peer = %peer_ip_port,
@@ -6539,7 +6538,7 @@ mod resource_tests {
     async fn incoming_utp_connection_counts_as_utp_peer() {
         let (incoming_tx, incoming_peer_rx) = mpsc::channel(4);
         let (manager_command_tx, manager_command_rx) = mpsc::channel(4);
-        let (manager_event_tx, _manager_event_rx) = mpsc::channel(16);
+        let (manager_event_tx, mut manager_event_rx) = mpsc::channel(16);
         let (metrics_tx, mut metrics_rx) = watch::channel(TorrentMetrics::default());
         let (shutdown_tx, _) = broadcast::channel(1);
         let settings = Arc::new(Settings::default());
@@ -6612,11 +6611,15 @@ mod resource_tests {
             .await
             .unwrap();
 
+        // Registration can appear in metrics before the handshake succeeds.
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 metrics_rx.changed().await.unwrap();
                 let metrics = metrics_rx.borrow().clone();
-                if metrics.utp_peer_count == 1 && metrics.tcp_peer_count == 0 {
+                if metrics.utp_peer_count == 1
+                    && metrics.tcp_peer_count == 0
+                    && metrics.peers.iter().any(|peer| peer.connection_count == 1)
+                {
                     break;
                 }
             }
@@ -6631,6 +6634,57 @@ mod resource_tests {
         run_task.await.unwrap().unwrap();
         resource_handle.abort();
         let _ = std::fs::remove_dir_all(&temp_dir);
+
+        let connected = std::iter::from_fn(|| manager_event_rx.try_recv().ok())
+            .filter(|e| matches!(e, ManagerEvent::PeerConnected { info_hash: hash } if hash == &info_hash))
+            .count();
+        assert_eq!(connected, 1, "one inbound session must emit one connection");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn outgoing_peer_connected_requires_a_successful_handshake() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for valid in [false, true] {
+            let (mut manager, _commands, control, _shutdown, resources) = setup_test_harness();
+            Arc::make_mut(&mut manager.settings).client_id = "a".repeat(20);
+            let (events, mut rx) = mpsc::channel(32);
+            manager.manager_event_tx = events;
+            let resource_task = tokio::spawn(resources.run());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            manager.connect_to_peer(listener.local_addr().unwrap());
+            let task = tokio::spawn(manager.run(false));
+
+            let connected = tokio::time::timeout(Duration::from_secs(5), async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut handshake = [0; 68];
+                stream.read_exact(&mut handshake).await.unwrap();
+                handshake[48..].fill(b'b');
+                if !valid {
+                    handshake[28] ^= 1; // Wrong torrent hash.
+                }
+                stream.write_all(&handshake).await.unwrap();
+                stream.shutdown().await.unwrap();
+
+                // The session's disconnect follows any successful handshake.
+                let mut count = 0;
+                loop {
+                    match rx.recv().await.expect("manager closed before disconnect") {
+                        ManagerEvent::PeerConnected { .. } => count += 1,
+                        ManagerEvent::PeerDisconnected { .. } => break count,
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("outbound handshake and disconnect");
+
+            control.send(ManagerCommand::Shutdown).await.unwrap();
+            task.await.unwrap().unwrap();
+            resource_task.abort();
+            assert_eq!(connected, usize::from(valid));
+        }
     }
 
     #[tokio::test]

@@ -91,11 +91,11 @@ fn peer_stream_event_samples(
     torrent: &TorrentDisplayState,
     visible_columns: usize,
 ) -> Vec<PeerStreamEventSample> {
-    let len = torrent
-        .peer_discovery_history
+    let [discoveries, connections, disconnects] = torrent.peer_history();
+    let len = discoveries
         .len()
-        .max(torrent.peer_connection_history.len())
-        .max(torrent.peer_disconnect_history.len());
+        .max(connections.len())
+        .max(disconnects.len());
     let start = len.saturating_sub(visible_columns);
     let history_value = |history: &[u64], index: usize| {
         let offset = len.saturating_sub(history.len());
@@ -108,9 +108,9 @@ fn peer_stream_event_samples(
 
     (start..len)
         .map(|index| PeerStreamEventSample {
-            connected: history_value(&torrent.peer_connection_history, index),
-            discovered: history_value(&torrent.peer_discovery_history, index),
-            disconnected: history_value(&torrent.peer_disconnect_history, index),
+            connected: history_value(connections, index),
+            discovered: history_value(discoveries, index),
+            disconnected: history_value(disconnects, index),
         })
         .collect()
 }
@@ -166,7 +166,7 @@ impl PeerStreamData {
         let live_peers = &torrent.latest_state.peers;
         let inferred_useful_count = live_peers
             .iter()
-            .filter(|peer| peer_is_useful(peer))
+            .filter(|peer| peer_is_useful(torrent, peer))
             .count();
         let reported_useful_count = torrent
             .latest_state
@@ -285,11 +285,11 @@ fn aggregate_histories(
     active_count: usize,
     useful_count: usize,
 ) -> Vec<HistoryBucket> {
-    let len = torrent
-        .peer_discovery_history
+    let [discoveries, connections, disconnects] = torrent.peer_history();
+    let len = discoveries
         .len()
-        .max(torrent.peer_connection_history.len())
-        .max(torrent.peer_disconnect_history.len());
+        .max(connections.len())
+        .max(disconnects.len());
     if len == 0 || requested_columns == 0 {
         return vec![HistoryBucket {
             active: active_count as f64,
@@ -307,10 +307,10 @@ fn aggregate_histories(
             .unwrap_or(0)
     };
     let connected_total: i128 = (0..len)
-        .map(|index| i128::from(history_value(&torrent.peer_connection_history, index)))
+        .map(|index| i128::from(history_value(connections, index)))
         .sum();
     let disconnected_total: i128 = (0..len)
-        .map(|index| i128::from(history_value(&torrent.peer_disconnect_history, index)))
+        .map(|index| i128::from(history_value(disconnects, index)))
         .sum();
     let mut running_active = (active_count as i128 - connected_total + disconnected_total).max(0);
     let useful_ratio = useful_count as f64 / active_count.max(1) as f64;
@@ -318,9 +318,9 @@ fn aggregate_histories(
     let mut buckets = vec![HistoryBucket::default(); columns];
 
     for index in 0..len {
-        let discovered = history_value(&torrent.peer_discovery_history, index);
-        let connected = history_value(&torrent.peer_connection_history, index);
-        let disconnected = history_value(&torrent.peer_disconnect_history, index);
+        let discovered = history_value(discoveries, index);
+        let connected = history_value(connections, index);
+        let disconnected = history_value(disconnects, index);
         running_active = (running_active + i128::from(connected) - i128::from(disconnected)).max(0);
         let target_index = (index * columns / len).min(columns - 1);
         let target = &mut buckets[target_index];
@@ -346,15 +346,11 @@ fn build_visual_peers(torrent: &TorrentDisplayState, time: f64) -> Vec<VisualPee
     const PEER_LIMIT: usize = 64;
     const EVENT_BUCKETS: usize = 12;
     let peers = &torrent.latest_state.peers;
-    let max_speed = peers
-        .iter()
-        .map(|peer| {
-            peer.download_speed_bps
-                .saturating_add(peer.upload_speed_bps)
-        })
-        .max()
-        .unwrap_or(1)
-        .max(1) as f64;
+    let combined = |peer: &PeerInfo| {
+        let [dl, ul] = torrent.display_peer_speed(peer);
+        dl.saturating_add(ul)
+    };
+    let max_speed = peers.iter().map(combined).max().unwrap_or(1).max(1) as f64;
     let step = peers.len().div_ceil(PEER_LIMIT).max(1);
     let mut visual = peers
         .iter()
@@ -363,9 +359,7 @@ fn build_visual_peers(torrent: &TorrentDisplayState, time: f64) -> Vec<VisualPee
         .take(PEER_LIMIT)
         .map(|(index, peer)| {
             let id = stable_peer_id(peer, index);
-            let speed = peer
-                .download_speed_bps
-                .saturating_add(peer.upload_speed_bps) as f64;
+            let speed = combined(peer) as f64;
             let activity = (speed / max_speed).sqrt().clamp(0.08, 1.0);
             let piece_ratio = peer.bitfield.iter().filter(|has_piece| **has_piece).count() as f64
                 / peer.bitfield.len().max(1) as f64;
@@ -386,10 +380,8 @@ fn build_visual_peers(torrent: &TorrentDisplayState, time: f64) -> Vec<VisualPee
     let missing_count = reported_count
         .saturating_sub(peers.len())
         .min(PEER_LIMIT.saturating_sub(visual.len()));
-    let aggregate_speed = torrent
-        .latest_state
-        .download_speed_bps
-        .saturating_add(torrent.latest_state.upload_speed_bps);
+    let [download, upload] = torrent.display_speed();
+    let aggregate_speed = download.saturating_add(upload);
     let aggregate_activity = if aggregate_speed == 0 { 0.12 } else { 0.55 };
     let beneficial_count = torrent
         .latest_state
@@ -407,31 +399,24 @@ fn build_visual_peers(torrent: &TorrentDisplayState, time: f64) -> Vec<VisualPee
         });
     }
 
-    let len = torrent.peer_discovery_history.len();
+    let [discoveries, connections, disconnects] = torrent.peer_history();
+    let len = discoveries.len();
     for age in 0..EVENT_BUCKETS.min(len) {
         let index = len - 1 - age;
         for (state, count, salt) in [
             (
                 VisualPeerState::Discovered,
-                torrent.peer_discovery_history[index],
+                discoveries[index],
                 0xd15c_0000_u64,
             ),
             (
                 VisualPeerState::Connecting,
-                torrent
-                    .peer_connection_history
-                    .get(index)
-                    .copied()
-                    .unwrap_or(0),
+                connections.get(index).copied().unwrap_or(0),
                 0xc011_0000_u64,
             ),
             (
                 VisualPeerState::Leaving,
-                torrent
-                    .peer_disconnect_history
-                    .get(index)
-                    .copied()
-                    .unwrap_or(0),
+                disconnects.get(index).copied().unwrap_or(0),
                 0xde1e_0000_u64,
             ),
         ] {
@@ -451,10 +436,9 @@ fn build_visual_peers(torrent: &TorrentDisplayState, time: f64) -> Vec<VisualPee
     visual
 }
 
-fn peer_is_useful(peer: &PeerInfo) -> bool {
+fn peer_is_useful(torrent: &TorrentDisplayState, peer: &PeerInfo) -> bool {
     !peer.peer_choking
-        && (peer.download_speed_bps > 0
-            || peer.upload_speed_bps > 0
+        && (torrent.display_peer_speed(peer) != [0, 0]
             || (peer.peer_interested && peer.am_interested))
 }
 

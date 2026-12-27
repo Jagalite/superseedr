@@ -395,7 +395,11 @@ impl EngineSnapshot {
         let now = Instant::now();
         let to_wall = |instant| instant_as_unix_ms(instant, now, wall_ms);
         Self {
-            settings: settings.clone(),
+            // Keep local display preferences out of the existing wire format.
+            settings: Settings {
+                live_rates: Default::default(),
+                ..settings.clone()
+            },
             randomize_client_port: settings.randomize_client_port,
             dht_status: dht_status.clone(),
             dht_wave: dht_wave.clone(),
@@ -747,6 +751,27 @@ mod tests {
         );
         let bytes = serde_json::to_vec(&snapshot).expect("serialize snapshot");
         serde_json::from_slice(&bytes).expect("decode snapshot")
+    }
+
+    #[test]
+    fn local_metric_preferences_do_not_change_the_snapshot_wire_format() {
+        let state = sample_state();
+        let mut settings = Settings::default();
+        settings.live_rates.disk = crate::config::RateWindow::Instantaneous;
+        let snapshot = EngineSnapshot::capture(
+            &state,
+            &settings,
+            &DhtStatus::default(),
+            &DhtWaveTelemetry::default(),
+        );
+        let wire = serde_json::to_value(&snapshot).unwrap();
+        assert!(wire["settings"].get("live_rates").is_none());
+        let decoded: EngineSnapshot = serde_json::from_value(wire).unwrap();
+        assert!(decoded.settings.live_rates.is_default());
+        assert_eq!(
+            settings.live_rates.disk,
+            crate::config::RateWindow::Instantaneous
+        );
     }
 
     fn tracked_peer(

@@ -454,6 +454,8 @@ struct SharedSettingsConfig {
     #[serde(alias = "layout")]
     pub ui_layout_mode: UiLayoutMode,
     pub ui_refresh_rate: DataRate,
+    #[serde(default, skip_serializing_if = "LiveRates::is_default")]
+    pub live_rates: LiveRates,
     pub persist_graph_history: bool,
     pub default_download_folder: Option<PathBuf>,
     pub max_connected_peers: usize,
@@ -490,6 +492,7 @@ impl Default for SharedSettingsConfig {
             ui_custom_theme: settings.ui_custom_theme,
             ui_layout_mode: settings.ui_layout_mode,
             ui_refresh_rate: settings.ui_refresh_rate,
+            live_rates: settings.live_rates,
             persist_graph_history: settings.persist_graph_history,
             default_download_folder: None,
             max_connected_peers: settings.max_connected_peers,
@@ -944,6 +947,7 @@ impl SharedSettingsConfig {
             ui_custom_theme: settings.ui_custom_theme.clone(),
             ui_layout_mode: settings.ui_layout_mode,
             ui_refresh_rate: settings.ui_refresh_rate,
+            live_rates: settings.live_rates,
             persist_graph_history: settings.persist_graph_history,
             default_download_folder: settings
                 .default_download_folder
@@ -986,6 +990,7 @@ impl SharedSettingsConfig {
         settings.ui_custom_theme = self.ui_custom_theme.clone();
         settings.ui_layout_mode = self.ui_layout_mode;
         settings.ui_refresh_rate = self.ui_refresh_rate;
+        settings.live_rates = self.live_rates;
         settings.persist_graph_history = self.persist_graph_history;
         settings.default_download_folder = self
             .default_download_folder
@@ -3840,6 +3845,48 @@ mod tests {
             assert_eq!(standalone.ui_refresh_rate, DataRate::Rate30s);
             assert_eq!(shared.ui_refresh_rate, DataRate::Rate30s);
         }
+    }
+
+    #[test]
+    fn live_rates_roundtrip_and_legacy_defaults() {
+        let mut settings: Settings = toml::from_str("").unwrap();
+        assert_eq!(settings.live_rates, LiveRates::default());
+        assert!(!toml::to_string(&settings).unwrap().contains("live_rates"));
+        let partial: Settings = toml::from_str(
+            "[live_rates]\ndisk = 'Instantaneous'\n[live_rates.refresh]\nram = 'Ms250'",
+        )
+        .unwrap();
+        assert_eq!(partial.live_rates.disk, RateWindow::Instantaneous);
+        assert_eq!(partial.live_rates.network, RateWindow::Sec1);
+        assert_eq!(partial.live_rates.refresh.ram, RefreshInterval::Ms250);
+        assert_eq!(partial.live_rates.refresh.cpu, RefreshInterval::Sec1);
+        assert_eq!(partial.live_rates.refresh.graph, RefreshInterval::MatchFps);
+        settings.live_rates = LiveRates {
+            network: RateWindow::Instantaneous,
+            disk: RateWindow::Classic,
+            iops: RateWindow::Ms250,
+            torrent: RateWindow::Ms500,
+            peer: RateWindow::Sec5,
+            refresh: RefreshRates {
+                graph: RefreshInterval::Ms100,
+                peer_stream: RefreshInterval::Classic,
+                ram: RefreshInterval::Sec2,
+                ..Default::default()
+            },
+        };
+        let encoded = toml::to_string(&settings).unwrap();
+        assert_eq!(
+            toml::from_str::<Settings>(&encoded).unwrap().live_rates,
+            settings.live_rates
+        );
+        let shared = SharedSettingsConfig::from_settings(&settings, None).unwrap();
+        let encoded = toml::to_string(&shared).unwrap();
+        let mut restored = Settings::default();
+        toml::from_str::<SharedSettingsConfig>(&encoded)
+            .unwrap()
+            .apply_to_settings(&mut restored, None)
+            .unwrap();
+        assert_eq!(restored.live_rates, settings.live_rates);
     }
 
     #[test]

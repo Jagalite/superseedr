@@ -2351,8 +2351,8 @@ where
         peer_count += state
             .number_of_successfully_connected_peers
             .max(state.peers.len());
-        download_bps = download_bps.saturating_add(torrent.smoothed_download_speed_bps);
-        upload_bps = upload_bps.saturating_add(torrent.smoothed_upload_speed_bps);
+        download_bps = download_bps.saturating_add(torrent.display_speed()[0]);
+        upload_bps = upload_bps.saturating_add(torrent.display_speed()[1]);
         total_size = total_size.saturating_add(state.total_size);
         latest_added_at_unix_secs = latest_added_at_unix_secs.max(torrent.added_at_unix_secs);
         states.insert(state.torrent_control_state.clone());

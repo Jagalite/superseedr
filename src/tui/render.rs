@@ -48,8 +48,7 @@ pub(crate) fn compute_effects_activity_speed_multiplier(
     if app_state.theme.name == ThemeName::Show {
         return 1.0;
     }
-    let dl_bps = app_state.avg_download_history.last().copied().unwrap_or(0) as f64;
-    let ul_bps = app_state.avg_upload_history.last().copied().unwrap_or(0) as f64;
+    let [dl_bps, ul_bps] = app_state.display_rates().network.map(|bps| bps as f64);
 
     let dl_limit = app_state.effective_download_limit_bps;
     let dl_ref = if !crate::config::is_unlimited_rate_limit_bps(dl_limit) {

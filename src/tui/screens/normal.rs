@@ -213,45 +213,47 @@ const GRAPH_MODES: [GraphDisplayMode; 12] = [
 
 // A larger window becomes useful once samples extend beyond the previous window.
 // Zero-valued samples still count: idle history is real data.
+fn graph_mode_available(state: &AppState, now: u64, mode: GraphDisplayMode) -> bool {
+    if matches!(mode, GraphDisplayMode::Auto | GraphDisplayMode::OneMinute) {
+        return true;
+    }
+    let (_, _, tier) = graph_window_spec(mode);
+    let oldest = now.saturating_sub(mode.as_seconds() as u64);
+    let cutoff = now.saturating_sub(mode.prev().as_seconds() as u64);
+    let in_window = |ts: u64| ts >= oldest && ts <= cutoff;
+    let activity = |series: &ActivityHistorySeries| {
+        activity_points_for_tier(series, tier)
+            .iter()
+            .any(|point| in_window(point.ts_unix))
+    };
+    match state.chart_panel_view {
+        ChartPanelView::Network => network_points_for_tier(state, tier)
+            .iter()
+            .any(|point| in_window(point.ts_unix)),
+        ChartPanelView::Cpu => activity(&state.activity_history_state.cpu),
+        ChartPanelView::Ram => activity(&state.activity_history_state.ram),
+        ChartPanelView::Disk => activity(&state.activity_history_state.disk),
+        ChartPanelView::Peers => activity(&state.activity_history_state.peers),
+        ChartPanelView::Tuning => activity(&state.activity_history_state.tuning),
+        ChartPanelView::TorrentOverlay => selected_torrent_entry(state)
+            .and_then(|(hash, _)| {
+                state
+                    .activity_history_state
+                    .torrents
+                    .get(&hex::encode(hash))
+            })
+            .is_some_and(activity),
+        ChartPanelView::MultiTorrentOverlay => {
+            state.activity_history_state.torrents.values().any(activity)
+        }
+    }
+}
+
 fn available_graph_modes(state: &AppState, now: u64) -> Vec<GraphDisplayMode> {
     GRAPH_MODES
         .iter()
         .copied()
-        .filter(|mode| {
-            if matches!(mode, GraphDisplayMode::Auto | GraphDisplayMode::OneMinute) {
-                return true;
-            }
-            let (_, _, tier) = graph_window_spec(*mode);
-            let oldest = now.saturating_sub(mode.as_seconds() as u64);
-            let cutoff = now.saturating_sub(mode.prev().as_seconds() as u64);
-            let in_window = |ts: u64| ts >= oldest && ts <= cutoff;
-            let activity = |series: &ActivityHistorySeries| {
-                activity_points_for_tier(series, tier)
-                    .iter()
-                    .any(|point| in_window(point.ts_unix))
-            };
-            match state.chart_panel_view {
-                ChartPanelView::Network => network_points_for_tier(state, tier)
-                    .iter()
-                    .any(|point| in_window(point.ts_unix)),
-                ChartPanelView::Cpu => activity(&state.activity_history_state.cpu),
-                ChartPanelView::Ram => activity(&state.activity_history_state.ram),
-                ChartPanelView::Disk => activity(&state.activity_history_state.disk),
-                ChartPanelView::Peers => activity(&state.activity_history_state.peers),
-                ChartPanelView::Tuning => activity(&state.activity_history_state.tuning),
-                ChartPanelView::TorrentOverlay => selected_torrent_entry(state)
-                    .and_then(|(hash, _)| {
-                        state
-                            .activity_history_state
-                            .torrents
-                            .get(&hex::encode(hash))
-                    })
-                    .is_some_and(activity),
-                ChartPanelView::MultiTorrentOverlay => {
-                    state.activity_history_state.torrents.values().any(activity)
-                }
-            }
-        })
+        .filter(|&mode| graph_mode_available(state, now, mode))
         .collect()
 }
 
@@ -1340,7 +1342,7 @@ fn torrent_peer_files_layout(app_state: &AppState, area: Rect) -> Option<PeerFil
 
     let torrent = selected_torrent(app_state)?;
     let (sort_by, sort_direction) = app_state.peer_sort;
-    let peer_rows = displayed_peers_for_table(&torrent.latest_state, sort_by, sort_direction);
+    let peer_rows = displayed_peers_for_table(torrent, sort_by, sort_direction);
     let peer_table_height = peer_table_height_for_row_count(peer_rows.len());
 
     if area.height >= MIN_SWARM_AVAILABILITY_HEIGHT {
@@ -2125,9 +2127,7 @@ pub fn draw_footer(
 
     if show_branding {
         #[cfg(any(feature = "dht", feature = "pex"))]
-        let current_dl_speed = *app_state.avg_download_history.last().unwrap_or(&0);
-        #[cfg(any(feature = "dht", feature = "pex"))]
-        let current_ul_speed = *app_state.avg_upload_history.last().unwrap_or(&0);
+        let [current_dl_speed, current_ul_speed] = app_state.display_rates().network;
         let fx_enabled = ctx.theme.effects.enabled();
         let theme_name = theme_display_name(app_state, ctx);
         let fps_label = footer_fps_label(app_state);
@@ -2589,20 +2589,20 @@ pub fn draw_torrent_list(f: &mut Frame, app_state: &AppState, area: Rect, ctx: &
                                 }
                                 ColumnId::DownSpeed => {
                                     let style = if state.data_available {
-                                        speed_to_style(ctx, torrent.smoothed_download_speed_bps)
+                                        speed_to_style(ctx, torrent.display_speed()[0])
                                     } else {
                                         Style::default().fg(row_color)
                                     };
-                                    Cell::from(format_speed(torrent.smoothed_download_speed_bps))
+                                    Cell::from(format_speed(torrent.display_speed()[0]))
                                         .style(ctx.apply(style))
                                 }
                                 ColumnId::UpSpeed => {
                                     let style = if state.data_available {
-                                        speed_to_style(ctx, torrent.smoothed_upload_speed_bps)
+                                        speed_to_style(ctx, torrent.display_speed()[1])
                                     } else {
                                         Style::default().fg(row_color)
                                     };
-                                    Cell::from(format_speed(torrent.smoothed_upload_speed_bps))
+                                    Cell::from(format_speed(torrent.display_speed()[1]))
                                         .style(ctx.apply(style))
                                 }
                             }
@@ -3152,6 +3152,95 @@ fn selected_torrent_critical_details(
     })
 }
 
+/// Continue to move an idle trace while activity is still visible. A blank
+/// graph, a hidden chart and a long-term aggregate need no extra repaint.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn graph_animation_active(state: &AppState) -> bool {
+    if !state.live_metrics.graph_advanced()
+        || state.screen_area.height < 30
+        || state.screen_area.width < 40
+    {
+        return false;
+    }
+    // A saved range can be unavailable for this chart. Follow the same
+    // one-minute fallback as the renderer without building the whole menu.
+    let mode = if state.graph_mode == GraphDisplayMode::Auto {
+        state.auto_graph_window.effective_mode
+    } else {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if graph_mode_available(state, now, state.graph_mode) {
+            state.graph_mode
+        } else {
+            GraphDisplayMode::OneMinute
+        }
+    };
+    let (count, _, tier) = graph_window_spec(mode);
+    if tier != HistoryTier::Second1s {
+        return false;
+    }
+    let active = |series: &ActivityHistorySeries| {
+        series
+            .tiers
+            .second_1s
+            .iter()
+            .rev()
+            .take(count)
+            .any(|s| s.primary > 0 || s.secondary > 0)
+    };
+    match state.chart_panel_view {
+        ChartPanelView::Tuning => false,
+        ChartPanelView::Cpu => active(&state.activity_history_state.cpu),
+        ChartPanelView::Ram => active(&state.activity_history_state.ram),
+        ChartPanelView::Peers => active(&state.activity_history_state.peers),
+        ChartPanelView::Disk => active(&state.activity_history_state.disk),
+        ChartPanelView::TorrentOverlay => selected_torrent_entry(state)
+            .and_then(|(hash, _)| {
+                state
+                    .activity_history_state
+                    .torrents
+                    .get(&hex::encode(hash))
+            })
+            .is_some_and(active),
+        // Aggregate history includes all overlay traffic. Avoid scanning every
+        // torrent series just to decide whether an idle frame should be drawn.
+        ChartPanelView::Network | ChartPanelView::MultiTorrentOverlay => state
+            .network_history_state
+            .tiers
+            .second_1s
+            .iter()
+            .rev()
+            .take(count)
+            .any(|p| p.download_bps > 0 || p.upload_bps > 0 || p.backoff_ms_max > 0),
+    }
+}
+
+/// A fractional time step is drawn on copies of the series only. The last
+/// committed point and the live endpoint bound the unfinished second.
+fn with_live_endpoint(mut series: Vec<u64>, value: Option<u64>, phase: f64) -> Vec<u64> {
+    if let Some(value) = value {
+        if phase == 0.0 && !series.is_empty() {
+            *series.last_mut().unwrap() = value;
+        } else {
+            series.push(value);
+        }
+    }
+    series
+}
+
+fn position_live_line(points: &mut [(f64, f64)], phase: f64) {
+    if phase <= 0.0 || points.len() < 3 {
+        return;
+    }
+    // Clip the oldest segment at the moving left boundary so a terminal
+    // renderer that rejects out-of-bounds points doesn't lose the first line.
+    points[0] = (phase, points[0].1 + (points[1].1 - points[0].1) * phase);
+    let end = points.len() - 1;
+    points[end].0 = points[end - 1].0 + phase;
+}
+
 pub fn draw_network_chart(
     f: &mut Frame,
     app_state: &AppState,
@@ -3166,7 +3255,7 @@ pub fn draw_network_chart(
         if data.is_empty() {
             return Vec::new();
         }
-        let mut smoothed_data = Vec::with_capacity(data.len());
+        let mut smoothed_data = Vec::with_capacity(data.len() + 1);
         let mut last_ema = data[0] as f64;
         smoothed_data.push(last_ema as u64);
         for &value in data.iter().skip(1) {
@@ -3180,13 +3269,28 @@ pub fn draw_network_chart(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let selected_mode = selected_graph_mode(app_state, &available_graph_modes(app_state, now_unix));
+    let all_modes = available_graph_modes(app_state, now_unix);
+    let selected_mode = selected_graph_mode(app_state, &all_modes);
     let effective_graph_mode = if selected_mode == GraphDisplayMode::Auto {
         app_state.auto_graph_window.effective_mode
     } else {
         selected_mode
     };
     let (points_to_show, step_secs, tier) = graph_window_spec(effective_graph_mode);
+    // A live sample can extend a second-resolution graph. Longer tiers
+    // retain their aggregate units and the tuning series remains untouched.
+    let live = app_state.live_metrics.graph.filter(|_| {
+        tier == HistoryTier::Second1s && app_state.chart_panel_view != ChartPanelView::Tuning
+    });
+    let phase = live.map_or(0.0, |snapshot| snapshot.phase);
+    let now_unix = live.map_or(now_unix, |snapshot| match app_state.chart_panel_view {
+        ChartPanelView::Network => snapshot.network_second,
+        _ => snapshot.activity_second,
+    });
+    let live_speed = |hash: &[u8]| {
+        live.and_then(|_| app_state.torrents.get(hash))
+            .map(TorrentDisplayState::graph_speed)
+    };
     let smoothing_period = 5.0;
     let alpha = 2.0 / (smoothing_period + 1.0);
 
@@ -3201,8 +3305,16 @@ pub fn draw_network_chart(
             let source_points = network_points_for_tier(app_state, tier);
             let (dl_history_slice, ul_history_slice, backoff_history_relevant_ms) =
                 build_time_aligned_window(source_points, step_secs, points_to_show, now_unix);
-            let smoothed_dl_data = smooth_data(&dl_history_slice, alpha);
-            let smoothed_ul_data = smooth_data(&ul_history_slice, alpha);
+            let smoothed_dl_data = with_live_endpoint(
+                smooth_data(&dl_history_slice, alpha),
+                live.map(|f| f.rates.network[0]),
+                phase,
+            );
+            let smoothed_ul_data = with_live_endpoint(
+                smooth_data(&ul_history_slice, alpha),
+                live.map(|f| f.rates.network[1]),
+                phase,
+            );
             let displayed_max_speed = smoothed_dl_data
                 .iter()
                 .chain(smoothed_ul_data.iter())
@@ -3275,6 +3387,8 @@ pub fn draw_network_chart(
             let (counts, _) =
                 build_time_aligned_pair_window(points, step_secs, points_to_show, now_unix);
             let scale = crate::persistence::activity_history::PEER_COUNT_SCALE;
+            let counts =
+                with_live_endpoint(counts, live.map(|f| f.peers.saturating_mul(scale)), phase);
             let peak = counts.iter().copied().max().unwrap_or(0).div_ceil(scale);
             // Use integer tick labels even for zero or one connected peer.
             let upper = calculate_nice_upper_bound(peak.max(2)).div_ceil(2) * 2;
@@ -3303,7 +3417,11 @@ pub fn draw_network_chart(
             let points = activity_points_for_tier(&app_state.activity_history_state.cpu, tier);
             let (cpu_x10, _) =
                 build_time_aligned_pair_window(points, step_secs, points_to_show, now_unix);
-            let smoothed = smooth_data(&cpu_x10, alpha);
+            let smoothed = with_live_endpoint(
+                smooth_data(&cpu_x10, alpha),
+                live.map(|f| (f.cpu.clamp(0.0, 100.0) * 10.0).round() as u64),
+                phase,
+            );
             let cpu_data: Vec<(f64, f64)> = smoothed
                 .iter()
                 .enumerate()
@@ -3333,7 +3451,8 @@ pub fn draw_network_chart(
             let points = activity_points_for_tier(&app_state.activity_history_state.ram, tier);
             let (ram_bytes, _) =
                 build_time_aligned_pair_window(points, step_secs, points_to_show, now_unix);
-            let smoothed = smooth_data(&ram_bytes, alpha);
+            let smoothed =
+                with_live_endpoint(smooth_data(&ram_bytes, alpha), live.map(|f| f.ram), phase);
             let ram_data: Vec<(f64, f64)> = smoothed
                 .iter()
                 .enumerate()
@@ -3364,8 +3483,16 @@ pub fn draw_network_chart(
             let points = activity_points_for_tier(&app_state.activity_history_state.disk, tier);
             let (read_bps, write_bps) =
                 build_time_aligned_pair_window(points, step_secs, points_to_show, now_unix);
-            let smoothed_read = smooth_data(&read_bps, alpha);
-            let smoothed_write = smooth_data(&write_bps, alpha);
+            let smoothed_read = with_live_endpoint(
+                smooth_data(&read_bps, alpha),
+                live.map(|f| f.rates.disk[0]),
+                phase,
+            );
+            let smoothed_write = with_live_endpoint(
+                smooth_data(&write_bps, alpha),
+                live.map(|f| f.rates.disk[1]),
+                phase,
+            );
             let displayed_max_speed = smoothed_read
                 .iter()
                 .chain(smoothed_write.iter())
@@ -3499,7 +3626,11 @@ pub fn draw_network_chart(
                     .zip(ul_hist.iter())
                     .map(|(dl, ul)| dl.saturating_add(*ul))
                     .collect();
-                let smoothed = smooth_data(&net_hist, alpha);
+                let smoothed = with_live_endpoint(
+                    smooth_data(&net_hist, alpha),
+                    live_speed(&info_hash),
+                    phase,
+                );
                 max_overlay_speed =
                     max_overlay_speed.max(smoothed.iter().copied().max().unwrap_or(0));
                 dataset_data.push(
@@ -3538,15 +3669,17 @@ pub fn draw_network_chart(
                 .map(|info_hash| {
                     (
                         info_hash.clone(),
-                        torrent_current_traffic(
-                            app_state,
-                            info_hash,
-                            tier,
-                            step_secs,
-                            points_to_show,
-                            now_unix,
-                            alpha,
-                        ),
+                        live_speed(info_hash).unwrap_or_else(|| {
+                            torrent_current_traffic(
+                                app_state,
+                                info_hash,
+                                tier,
+                                step_secs,
+                                points_to_show,
+                                now_unix,
+                                alpha,
+                            )
+                        }),
                         torrent_period_traffic(
                             app_state,
                             info_hash,
@@ -3557,7 +3690,7 @@ pub fn draw_network_chart(
                         ),
                     )
                 })
-                .filter(|(_, _, period_total)| *period_total > 0)
+                .filter(|(_, current, period_total)| *current > 0 || *period_total > 0)
                 .collect();
             ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
 
@@ -3569,38 +3702,6 @@ pub fn draw_network_chart(
 
             let mut seen = HashSet::new();
             chosen_hashes.retain(|hash| seen.insert(hash.clone()));
-            chosen_hashes.sort_by(|a, b| {
-                torrent_current_traffic(
-                    app_state,
-                    b,
-                    tier,
-                    step_secs,
-                    points_to_show,
-                    now_unix,
-                    alpha,
-                )
-                .cmp(&torrent_current_traffic(
-                    app_state,
-                    a,
-                    tier,
-                    step_secs,
-                    points_to_show,
-                    now_unix,
-                    alpha,
-                ))
-                .then_with(|| {
-                    torrent_period_traffic(app_state, b, tier, step_secs, points_to_show, now_unix)
-                        .cmp(&torrent_period_traffic(
-                            app_state,
-                            a,
-                            tier,
-                            step_secs,
-                            points_to_show,
-                            now_unix,
-                        ))
-                })
-            });
-
             let palette = [
                 ctx.state_info(),
                 ctx.state_success(),
@@ -3636,7 +3737,11 @@ pub fn draw_network_chart(
                     .zip(ul_hist.iter())
                     .map(|(dl, ul)| dl.saturating_add(*ul))
                     .collect();
-                let smoothed = smooth_data(&net_hist, alpha);
+                let smoothed = with_live_endpoint(
+                    smooth_data(&net_hist, alpha),
+                    live_speed(&info_hash),
+                    phase,
+                );
                 max_overlay_speed =
                     max_overlay_speed.max(smoothed.iter().copied().max().unwrap_or(0));
                 let data: Vec<(f64, f64)> = smoothed
@@ -3711,6 +3816,13 @@ pub fn draw_network_chart(
         _ => None,
     };
 
+    if phase > 0.0 {
+        for (points, (_, _, _, kind)) in dataset_data.iter_mut().zip(&dataset_specs) {
+            if matches!(kind, Some(ratatui::widgets::GraphType::Line)) {
+                position_live_line(points, phase);
+            }
+        }
+    }
     let mut datasets: Vec<ratatui::widgets::Dataset> = Vec::with_capacity(dataset_specs.len());
     for (idx, (name, color, emphasize, graph_type)) in dataset_specs.iter().enumerate() {
         let mut style = Style::default().fg(*color);
@@ -3740,7 +3852,6 @@ pub fn draw_network_chart(
         ChartPanelView::TorrentOverlay,
         ChartPanelView::MultiTorrentOverlay,
     ];
-    let all_modes = available_graph_modes(app_state, now_unix);
     let view_labels: Vec<&str> = all_views.iter().map(|view| view.to_string()).collect();
     let mode_labels: Vec<&str> = all_modes.iter().map(|mode| mode.to_string()).collect();
     let full_title_width = "Activity ".len()
@@ -3761,8 +3872,7 @@ pub fn draw_network_chart(
         .iter()
         .position(|mode| *mode == effective_graph_mode)
         .unwrap_or(1);
-    let current_download = app_state.avg_download_history.last().copied().unwrap_or(0);
-    let current_upload = app_state.avg_upload_history.last().copied().unwrap_or(0);
+    let [current_download, current_upload] = app_state.display_rates().network;
     let auto_color = if current_download >= current_upload {
         ctx.state_info()
     } else {
@@ -3806,7 +3916,7 @@ pub fn draw_network_chart(
         .x_axis(
             ratatui::widgets::Axis::default()
                 .style(ctx.apply(Style::default().fg(ctx.theme.semantic.overlay0)))
-                .bounds([0.0, points_to_show.saturating_sub(1) as f64])
+                .bounds([phase, points_to_show.saturating_sub(1) as f64 + phase])
                 .labels(x_labels),
         )
         .y_axis(
@@ -3923,7 +4033,9 @@ pub fn draw_stats_panel(
 ) {
     let summary = dashboard_stats_summary(app_state);
 
-    let dl_speed = *app_state.avg_download_history.last().unwrap_or(&0);
+    let rates = app_state.display_rates();
+    let [dl_speed, ul_speed] = rates.network;
+    let (ram_percent, ram_bytes) = app_state.display_ram();
     let dl_limit = app_state.effective_download_limit_bps;
     let dl_auto_limited = auto_download_limit_applied(settings.global_download_limit_bps, dl_limit);
 
@@ -3936,7 +4048,6 @@ pub fn draw_stats_panel(
         dl_auto_limited || (dl_limit > 0 && dl_speed >= dl_limit),
     );
 
-    let ul_speed = *app_state.avg_upload_history.last().unwrap_or(&0);
     let ul_limit = settings.global_upload_limit_bps;
     let peer_slot_limit = app_state
         .active_peer_limit
@@ -4116,18 +4227,14 @@ pub fn draw_stats_panel(
         Line::from(vec![
             Span::styled("CPU: ", ctx.apply(Style::default().fg(ctx.state_error()))),
             Span::styled(
-                format!("{:.1}%", app_state.cpu_usage),
+                format!("{:.1}%", app_state.display_cpu()),
                 ctx.apply(Style::default().fg(ctx.state_error())),
             ),
         ]),
         Line::from(vec![
             Span::styled("RAM: ", ctx.apply(Style::default().fg(ctx.state_warning()))),
             Span::styled(
-                format!(
-                    "{:.1}% ({})",
-                    app_state.ram_usage_percent,
-                    format_memory(app_state.app_ram_usage)
-                ),
+                format!("{:.1}% ({})", ram_percent, format_memory(ram_bytes)),
                 ctx.apply(Style::default().fg(ctx.state_warning())),
             ),
         ]),
@@ -4138,12 +4245,12 @@ pub fn draw_stats_panel(
             ),
             Span::styled("↑ ", ctx.apply(Style::default().fg(ctx.state_success()))),
             Span::styled(
-                format!("{:<12}", format_speed(app_state.avg_disk_read_bps)),
+                format!("{:<12}", format_speed(rates.disk[0])),
                 ctx.apply(Style::default().fg(ctx.state_success())),
             ),
             Span::styled("↓ ", ctx.apply(Style::default().fg(ctx.accent_sky()))),
             Span::styled(
-                format_speed(app_state.avg_disk_write_bps),
+                format_speed(rates.disk[1]),
                 ctx.apply(Style::default().fg(ctx.accent_sky())),
             ),
         ]),
@@ -4189,12 +4296,12 @@ pub fn draw_stats_panel(
             ),
             Span::styled("↑ ", ctx.apply(Style::default().fg(ctx.state_success()))),
             Span::styled(
-                format!("{:<12}", format_iops(app_state.read_iops)),
+                format!("{:<12}", format_iops(rates.iops[0])),
                 ctx.apply(Style::default().fg(ctx.state_success())),
             ),
             Span::styled("↓ ", ctx.apply(Style::default().fg(ctx.accent_sky()))),
             Span::styled(
-                format_iops(app_state.write_iops),
+                format_iops(rates.iops[1]),
                 ctx.apply(Style::default().fg(ctx.accent_sky())),
             ),
         ]),
@@ -4836,9 +4943,7 @@ pub fn draw_peer_stream(f: &mut Frame, app_state: &AppState, area: Rect, ctx: &T
 
     let (disc_slice, conn_slice, disconn_slice) = if let Some(torrent) = selected_torrent {
         let width = area.width.saturating_sub(2).max(1) as usize;
-        let dh = &torrent.peer_discovery_history;
-        let ch = &torrent.peer_connection_history;
-        let dch = &torrent.peer_disconnect_history;
+        let [dh, ch, dch] = torrent.peer_history();
 
         (
             &dh[dh.len().saturating_sub(width)..],
@@ -5293,7 +5398,7 @@ fn block_stream_title_color(app_state: &AppState, ctx: &ThemeContext) -> Color {
 
     let dl_tick = torrent.latest_state.blocks_in_this_tick;
     let ul_tick = torrent.latest_state.blocks_out_this_tick;
-    if dl_tick > 0 || ul_tick > 0 {
+    if !torrent.has_block_preview() && (dl_tick > 0 || ul_tick > 0) {
         return if dl_tick >= ul_tick {
             ctx.theme.scale.stream.inflow
         } else {
@@ -5302,8 +5407,7 @@ fn block_stream_title_color(app_state: &AppState, ctx: &ThemeContext) -> Color {
     }
 
     // Prevent title flicker by falling back to recent stream direction.
-    let in_history = &torrent.latest_state.blocks_in_history;
-    let out_history = &torrent.latest_state.blocks_out_history;
+    let [in_history, out_history] = torrent.block_history();
     let history_len = in_history.len().min(out_history.len());
     for i in (0..history_len).rev() {
         let dl = in_history[i];
@@ -5664,8 +5768,7 @@ fn draw_vertical_block_stream_content(
         return;
     }
 
-    let in_history = &torrent.latest_state.blocks_in_history;
-    let out_history = &torrent.latest_state.blocks_out_history;
+    let [in_history, out_history] = torrent.block_history();
     let allow_download_inflow = should_render_download_inflow(&torrent.latest_state);
 
     let in_slice = &in_history[in_history.len().saturating_sub(history_len)..];
@@ -5914,7 +6017,7 @@ fn draw_peers_table_impl(
             if peers_chunk.height > 0 {
                 let (sort_by, sort_direction) = app_state.peer_sort;
                 let peer_rows_to_display =
-                    displayed_peers_for_table(state, sort_by, sort_direction);
+                    displayed_peers_for_table(torrent, sort_by, sort_direction);
                 let flashing_peer_addresses = swarm_heatmap_flashing_peer_addresses(
                     Some(heatmap_flash),
                     &state.peers,
@@ -6179,21 +6282,23 @@ fn peer_table_height_for_row_count(row_count: usize) -> u16 {
 }
 
 fn displayed_peers_for_table(
-    state: &crate::app::TorrentMetrics,
+    torrent: &TorrentDisplayState,
     sort_by: PeerSortColumn,
     sort_direction: SortDirection,
 ) -> Vec<PeerTableRow> {
+    let state = &torrent.latest_state;
     let has_established_peers = state.peers.iter().any(|p| p.last_action != "Connecting...");
-    let mut peers_to_display: Vec<PeerInfo> = if has_established_peers {
-        state
-            .peers
-            .iter()
-            .filter(|p| p.last_action != "Connecting...")
-            .cloned()
-            .collect()
-    } else {
-        state.peers.clone()
-    };
+    let mut peers_to_display: Vec<PeerInfo> = state
+        .peers
+        .iter()
+        .filter(|p| !has_established_peers || p.last_action != "Connecting...")
+        .map(|peer| {
+            // The sort, activity grouping and labels must all see the same rates.
+            let mut row = peer.clone();
+            [row.download_speed_bps, row.upload_speed_bps] = torrent.display_peer_speed(peer);
+            row
+        })
+        .collect();
 
     peers_to_display.sort_by(|a, b| compare_peer_table_rows(a, b, state, sort_by, sort_direction));
 
@@ -6839,8 +6944,8 @@ fn file_tree_row_has_visible_activity(
     is_dir: bool,
     text_len: usize,
 ) -> bool {
-    let download_wave = file_activity_wave_profile(torrent.smoothed_download_speed_bps, text_len);
-    let upload_wave = file_activity_wave_profile(torrent.smoothed_upload_speed_bps, text_len);
+    let download_wave = file_activity_wave_profile(torrent.display_speed()[0], text_len);
+    let upload_wave = file_activity_wave_profile(torrent.display_speed()[1], text_len);
     let (download_paths, upload_paths) =
         file_tree_activity_paths(torrent, relative_path, is_dir, download_wave, upload_wave);
     !download_paths.is_empty() || !upload_paths.is_empty()
@@ -6940,8 +7045,8 @@ fn render_file_tree_name_spans(
 ) -> Vec<Span<'static>> {
     let chars: Vec<char> = display_name.chars().collect();
     let len = chars.len().max(1);
-    let download_wave = file_activity_wave_profile(torrent.smoothed_download_speed_bps, len);
-    let upload_wave = file_activity_wave_profile(torrent.smoothed_upload_speed_bps, len);
+    let download_wave = file_activity_wave_profile(torrent.display_speed()[0], len);
+    let upload_wave = file_activity_wave_profile(torrent.display_speed()[1], len);
     let (download_paths, upload_paths) =
         file_tree_activity_paths(torrent, relative_path, is_dir, download_wave, upload_wave);
     let row_active = !download_paths.is_empty() || !upload_paths.is_empty();
@@ -8903,8 +9008,14 @@ mod tests {
             peer.upload_speed_bps = 0;
         }
 
-        let peers =
-            displayed_peers_for_table(&state, PeerSortColumn::Address, SortDirection::Ascending);
+        let peers = displayed_peers_for_table(
+            &TorrentDisplayState {
+                latest_state: state,
+                ..Default::default()
+            },
+            PeerSortColumn::Address,
+            SortDirection::Ascending,
+        );
 
         assert_eq!(peers.len(), MAX_INACTIVE_ONLY_PEERS_IN_TABLE);
         assert!(peers.iter().all(|row| match row {
@@ -8923,8 +9034,14 @@ mod tests {
             }
         }
 
-        let peers =
-            displayed_peers_for_table(&state, PeerSortColumn::DL, SortDirection::Descending);
+        let peers = displayed_peers_for_table(
+            &TorrentDisplayState {
+                latest_state: state,
+                ..Default::default()
+            },
+            PeerSortColumn::DL,
+            SortDirection::Descending,
+        );
         let active_count = peers
             .iter()
             .filter(|row| match row {
@@ -10128,6 +10245,189 @@ mod tests {
             ChartPanelView::MultiTorrentOverlay
         );
         assert_eq!(ChartPanelView::Network.prev(), ChartPanelView::Network);
+    }
+
+    #[test]
+    fn live_graph_interpolates_only_the_clipped_boundary_and_unfinished_endpoint() {
+        let saved = vec![20, 60, 40];
+        let visible = with_live_endpoint(saved.clone(), Some(800), 0.25);
+        assert_eq!(visible, [20, 60, 40, 800]);
+        let mut points: Vec<_> = visible
+            .iter()
+            .enumerate()
+            .map(|(x, &y)| (x as f64, y as f64))
+            .collect();
+        position_live_line(&mut points, 0.25);
+        assert_eq!(
+            points,
+            [(0.25, 30.0), (1.0, 60.0), (2.0, 40.0), (2.25, 800.0)]
+        );
+        assert_eq!(
+            with_live_endpoint(saved.clone(), Some(100), 0.0),
+            [20, 60, 100]
+        );
+        assert_eq!(with_live_endpoint(saved.clone(), None, 0.0), saved);
+    }
+
+    #[test]
+    fn live_dashboard_renders_preview_counts_and_sorts_peers_by_displayed_speed() {
+        use crate::telemetry::ui_telemetry::UiTelemetry;
+        let settings = crate::config::LiveRates::default();
+        let mut state = AppState {
+            mode: AppMode::Normal,
+            data_rate: DataRate::Rate4s,
+            screen_area: Rect::new(0, 0, 120, 45),
+            torrent_list_order: vec![vec![5; 20]],
+            ..Default::default()
+        };
+        let start = Instant::now();
+        state.live_metrics.start(start, state.data_rate, settings);
+        let hash = vec![5; 20];
+        UiTelemetry::on_metrics(
+            &mut state,
+            TorrentMetrics {
+                info_hash: hash.clone(),
+                session_total_downloaded: 500_000,
+                peers: vec![
+                    PeerInfo {
+                        address: "192.0.2.1:4001".into(),
+                        total_downloaded: 100_000,
+                        download_speed_bps: 900,
+                        ..Default::default()
+                    },
+                    PeerInfo {
+                        address: "192.0.2.2:4001".into(),
+                        total_downloaded: 400_000,
+                        download_speed_bps: 100,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        UiTelemetry::record_peer_activity(&mut state, &hash, 12, 3, 2, 4, 5);
+        UiTelemetry::record_disk_reads(&mut state, &hash, 250_000, &[]);
+        let now = start + Duration::from_millis(250);
+        UiTelemetry::advance_rates(&mut state, now, settings);
+        UiTelemetry::refresh_views(&mut state, now, |_| Default::default());
+        let rows = displayed_peers_for_table(
+            &state.torrents[&hash],
+            PeerSortColumn::DL,
+            SortDirection::Descending,
+        );
+        assert!(matches!(&rows[0], PeerTableRow::Peer(p) if p.download_speed_bps == 12_800_000));
+        assert_eq!(
+            state.torrents[&hash].latest_state.peers[0].download_speed_bps,
+            900
+        );
+        let text = render_stats_panel_text(&state, 70, 40);
+        assert!(text.contains(&format_speed(16_000_000)), "{text}");
+        assert!(text.contains(&format_speed(8_000_000)), "{text}");
+
+        let ctx = ThemeContext::new(state.theme, 0.0);
+        let mut terminal = Terminal::new(TestBackend::new(110, 10)).unwrap();
+        for view in PeerStreamVisualization::ALL {
+            state.ui.visualization_focus.peer_stream = view;
+            terminal
+                .draw(|f| draw_peer_stream(f, &state, f.area(), &ctx))
+                .unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(text.contains("Connected: 3"), "{view:?} {text}");
+            assert!(text.contains("Discovered: 12"), "{view:?} {text}");
+            assert!(text.contains("Disconnected: 2"), "{view:?} {text}");
+        }
+        terminal
+            .draw(|f| draw_vertical_block_stream_content(f, &state, f.area(), &ctx))
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert_eq!(text.matches('▼').count(), 4);
+        assert_eq!(text.matches('▲').count(), 5);
+        assert!(state.torrents[&hash]
+            .latest_state
+            .blocks_in_history
+            .is_empty());
+    }
+
+    #[test]
+    fn live_graph_repaints_visible_activity_and_leaves_long_ranges_and_tuning_alone() {
+        use crate::telemetry::ui_telemetry::UiTelemetry;
+        let mut state = AppState {
+            mode: AppMode::Normal,
+            data_rate: DataRate::Rate4s,
+            graph_mode: GraphDisplayMode::OneMinute,
+            screen_area: Rect::new(0, 0, 120, 45),
+            ..Default::default()
+        };
+        let settings = crate::config::LiveRates::default();
+        let start = Instant::now();
+        state.live_metrics.start(start, state.data_rate, settings);
+        UiTelemetry::on_second_tick_with_system_snapshot(&mut state, None);
+        let at = start + Duration::from_millis(250);
+        UiTelemetry::advance_rates(&mut state, at, settings);
+        UiTelemetry::refresh_views(&mut state, at, |_| Default::default());
+        assert!(!graph_animation_active(&state));
+        let ts_unix = state.live_metrics.graph.unwrap().network_second;
+        state
+            .network_history_state
+            .tiers
+            .second_1s
+            .push(NetworkHistoryPoint {
+                ts_unix,
+                download_bps: 1234,
+                ..Default::default()
+            });
+        assert!(graph_animation_active(&state));
+        state.screen_area.height = 22;
+        assert!(!graph_animation_active(&state));
+        state.screen_area.height = 45;
+        state.graph_mode = GraphDisplayMode::ThreeHours;
+        assert!(graph_animation_active(&state)); // Unavailable range shows the one-minute chart.
+        state
+            .network_history_state
+            .tiers
+            .minute_1m
+            .push(NetworkHistoryPoint {
+                ts_unix: ts_unix - 7200,
+                ..Default::default()
+            });
+        assert!(!graph_animation_active(&state));
+        state.graph_mode = GraphDisplayMode::OneMinute;
+        state.chart_panel_view = ChartPanelView::Tuning;
+        assert!(!graph_animation_active(&state));
+
+        let before = state.network_history_state.clone();
+        let ctx = ThemeContext::new(state.theme, 0.0);
+        for width in [44, 140] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 12)).unwrap();
+            for view in [
+                ChartPanelView::Network,
+                ChartPanelView::Cpu,
+                ChartPanelView::Ram,
+                ChartPanelView::Disk,
+                ChartPanelView::Peers,
+                ChartPanelView::Tuning,
+                ChartPanelView::TorrentOverlay,
+                ChartPanelView::MultiTorrentOverlay,
+            ] {
+                state.chart_panel_view = view;
+                terminal
+                    .draw(|f| draw_network_chart(f, &state, f.area(), &ctx))
+                    .unwrap();
+            }
+        }
+        assert_eq!(state.network_history_state, before);
     }
 
     #[test]

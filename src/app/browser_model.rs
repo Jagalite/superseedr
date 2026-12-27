@@ -13,6 +13,7 @@ pub struct UiState {
     pub effects_speed_multiplier: f64,
     pub measured_fps: Option<f64>,
     pub fps_sample_started_at: Option<Instant>,
+    pub fps_sample_due: bool,
     pub fps_sample_frames: u32,
     pub frame_wake_lag_ratio_ema: Option<f64>,
     pub frame_wake_lag_secs_ema: Option<f64>,
@@ -41,6 +42,9 @@ pub struct UiState {
 
 impl UiState {
     pub(super) fn record_drawn_frame(&mut self, now: Instant) {
+        // Count real draws, including input paints. The native frame clock
+        // decides when to publish, even when an idle deadline skipped drawing.
+        let due = std::mem::take(&mut self.fps_sample_due);
         let Some(sample_started_at) = self.fps_sample_started_at else {
             self.fps_sample_started_at = Some(now);
             self.fps_sample_frames = 0;
@@ -49,7 +53,7 @@ impl UiState {
 
         self.fps_sample_frames = self.fps_sample_frames.saturating_add(1);
         let elapsed = now.saturating_duration_since(sample_started_at);
-        if elapsed < UI_FPS_SAMPLE_INTERVAL {
+        if !due {
             return;
         }
 
